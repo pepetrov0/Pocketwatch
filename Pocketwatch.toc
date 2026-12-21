@@ -1,0 +1,6 @@
+## Interface: 30300
+## Title: Pocketwatch
+## Notes: Tiny speedometer: damage, healing, damage taken (rolling 5s) and threat.
+## SavedVariablesPerCharacter: PocketwatchDB
+
+Pocketwatch.lua

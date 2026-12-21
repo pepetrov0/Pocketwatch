@@ -1,0 +1,327 @@
+local WINDOW, MAX_ROWS = 30, 5 -- seconds of rolling average in combat; rows in the after-fight window
+local MODES = { "Damage", "Healing", "Damage Taken" }
+local RATE = { "DPS", "HPS", "DTPS", "TPS", "Lead", "Catch" } -- the last three exist only in the combat window
+local mode = 1
+
+-- absorb shields, by name so every rank matches; the damage they soak is credited as healing
+local SHIELDS = {}
+for _, id in ipairs({ 17, 47753, 11426, 1463, 7812, 543, 6143, 6229 }) do
+    local n = GetSpellInfo(id); if n then SHIELDS[n] = true end
+end
+
+local roster, pets, shielder = {}, {}, {} -- guid -> {name, class, unit} / guid -> owner guid / victim guid -> caster guid
+local buckets = { {}, {}, {} } -- [mode][second] = amount, for me only: feeds the in-combat rolling rate
+local stat = { {}, {}, {} }    -- [mode][guid] = { total, active seconds, last active second }: feeds the after-fight window
+local first = {} -- [mode] = when my first amount of this fight arrived
+local me, hasFight
+local cfg -- settings of the active talent spec of this character: { hide, lock, timeout, [window name] = position }
+
+---------------------------------------------------------------- roster
+local function Scan()
+    wipe(roster); wipe(pets)
+    local n = GetNumRaidMembers()
+    local function Add(u, p)
+        local g = UnitGUID(u); if not g then return end
+        roster[g] = { name = UnitName(u), class = select(2, UnitClass(u)), unit = u }
+        if p and UnitExists(p) then pets[UnitGUID(p)] = g end
+    end
+    if n > 0 then
+        for i = 1, n do Add("raid" .. i, "raidpet" .. i) end
+    else
+        Add("player", "pet")
+        for i = 1, GetNumPartyMembers() do Add("party" .. i, "partypet" .. i) end
+    end
+    me = UnitGUID("player")
+    if not roster[me] then Add("player", "pet") end
+end
+
+local function Owner(g, flags)
+    if roster[g] then return g end
+    if pets[g] then return pets[g] end
+    -- guardians/totems of ours aren't in any unit frame, but the log flags them as ours
+    if flags and bit.band(flags, COMBATLOG_OBJECT_AFFILIATION_MINE) > 0 then return me end
+end
+
+---------------------------------------------------------------- data
+local function Add(m, g, amount)
+    if not g or amount <= 0 then return end
+    local b = floor(GetTime())
+    local s = stat[m][g]; if not s then s = { 0, 0, 0 }; stat[m][g] = s end
+    s[1] = s[1] + amount
+    if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end -- a second counts as active if anything happened in it
+    if g == me then
+        buckets[m][b] = (buckets[m][b] or 0) + amount
+        first[m] = first[m] or GetTime()
+    end
+end
+
+local function Rate(m) -- my rolling rate
+    local t, sum, cutoff = buckets[m], 0, floor(GetTime()) - WINDOW
+    for b, v in pairs(t) do if b > cutoff then sum = sum + v else t[b] = nil end end
+    -- until WINDOW seconds have passed, divide by the time since my first amount (min 3s so one hit can't spike it)
+    return sum / max(3, min(WINDOW, GetTime() - (first[m] or 0)))
+end
+
+local function Avg(m, g) local s = stat[m][g]; return s and s[2] > 0 and s[1] / s[2] or 0 end
+
+-- Threat has no log event: once a second, everyone's threat on my target is stored for WINDOW seconds
+local hist, tguid, tacc = {}, nil, 0 -- hist[guid][second] = threat
+local function SampleThreat(dt)
+    tacc = tacc + dt; if tacc < 1 then return end
+    tacc = 0
+    local g = UnitGUID("target")
+    if g ~= tguid then tguid = g; wipe(hist) end -- new target: old values are not comparable
+    if not g or not UnitCanAttack("player", "target") then return end
+    local b = floor(GetTime())
+    for guid, p in pairs(roster) do
+        local h = hist[guid]; if not h then h = {}; hist[guid] = h end
+        h[b] = select(5, UnitDetailedThreatSituation(p.unit, "target")) or 0
+        for k in pairs(h) do if k <= b - WINDOW then h[k] = nil end end
+    end
+end
+
+local function ThreatRate(g) -- threat per second over the stored samples
+    local h, lo, hi = hist[g]
+    if not h then return 0 end
+    for k in pairs(h) do
+        if not lo or k < lo then lo = k end
+        if not hi or k > hi then hi = k end
+    end
+    return hi and hi > lo and (h[hi] - h[lo]) / (hi - lo) or 0
+end
+
+-- lead: my threat minus the highest in the group (+ I am on top, - someone, the tank, is ahead)
+-- eta: seconds until the gap closes at the current rates (someone catches me, or I catch the top), nil if it is not closing
+local function Lead()
+    if not UnitExists("target") or not UnitCanAttack("player", "target") then return end
+    local mine = select(5, UnitDetailedThreatSituation("player", "target")) or 0
+    local top, topG, others = nil, nil, {}
+    for g, p in pairs(roster) do
+        if g ~= me then
+            local v = select(5, UnitDetailedThreatSituation(p.unit, "target")) or 0
+            others[g] = v
+            if not top or v > top then top, topG = v, g end
+        end
+    end
+    if not top then return end
+    if mine == 0 and top == 0 then return end
+    local myRate, eta = ThreatRate(me)
+    if mine >= top then
+        for g, v in pairs(others) do
+            local closing = ThreatRate(g) - myRate
+            if closing > 0 then eta = min(eta or 1e9, (mine - v) / closing) end
+        end
+    else
+        local closing = myRate - ThreatRate(topG)
+        if closing > 0 then eta = (top - mine) / closing end
+    end
+    return mine - top, eta
+end
+
+-- arg layout: swing amount/absorbed = a1/a6, spell damage = a4/a9, heal amount/overheal = a4/a5
+local function Dmg(sg, sf, dg, amount, absorbed)
+    Add(1, Owner(sg, sf), amount)
+    if roster[dg] then
+        Add(3, dg, amount + (absorbed or 0))
+        if absorbed and absorbed > 0 then Add(2, shielder[dg], absorbed) end
+    end
+end
+
+local DAMAGE = { SPELL_DAMAGE = 1, RANGE_DAMAGE = 1, SPELL_PERIODIC_DAMAGE = 1, DAMAGE_SHIELD = 1 }
+local HEAL = { SPELL_HEAL = 1, SPELL_PERIODIC_HEAL = 1 }
+local AURA = { SPELL_AURA_APPLIED = 1, SPELL_AURA_REFRESH = 1 }
+
+---------------------------------------------------------------- UI: stock tooltip frame, stock fonts and status bar texture
+local BAR = "Interface\\TargetingFrame\\UI-StatusBar"
+local PAD, TOT_W, RATE_W = 8, 56, 52
+
+local DEFAULT = {}
+local function Frame(name, x, y, width, height)
+    local w = CreateFrame("Frame", name, UIParent)
+    w:SetSize(width, height)
+    w:SetPoint("CENTER", x, y)
+    DEFAULT[name] = { "CENTER", x, y }
+    w:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    w:SetBackdropColor(TOOLTIP_DEFAULT_BACKGROUND_COLOR.r, TOOLTIP_DEFAULT_BACKGROUND_COLOR.g, TOOLTIP_DEFAULT_BACKGROUND_COLOR.b)
+    w:SetBackdropBorderColor(TOOLTIP_DEFAULT_COLOR.r, TOOLTIP_DEFAULT_COLOR.g, TOOLTIP_DEFAULT_COLOR.b)
+    w:SetMovable(true); w:EnableMouse(true); w:RegisterForDrag("LeftButton")
+    w:SetClampedToScreen(true); w:Hide()
+    w:SetScript("OnDragStart", function(self) if not cfg.lock[name] then self:StartMoving() end end)
+    w:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local p, _, _, px, py = self:GetPoint()
+        cfg[name] = { p, px, py }
+    end)
+    return w
+end
+
+-- in combat: me only, four rates
+local CELL, ROW_H, HEAD_H = 44, 16, 24
+local live = Frame("PocketwatchLive", 0, -120, 6 * CELL + 2 * PAD, 38)
+local cells, caps = {}, {}
+for i = 1, 6 do
+    cells[i] = live:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    caps[i] = live:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    caps[i]:SetPoint("TOP", cells[i], "BOTTOM", 0, -1); caps[i]:SetText(RATE[i])
+end
+local function LayoutLive() -- only the numbers I chose to show, packed left, window shrinks to fit
+    local n = 0
+    for i = 1, 6 do
+        if cfg.hide[i] then cells[i]:Hide(); caps[i]:Hide()
+        else
+            n = n + 1
+            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (n - .5) * CELL, -8)
+            cells[i]:Show(); caps[i]:Show()
+        end
+    end
+    live:SetWidth(max(n, 1) * CELL + 2 * PAD)
+end
+
+-- out of combat: the whole group's class, total and average rate over active time
+local big = Frame("PocketwatchFight", 0, 0, 240, HEAD_H + MAX_ROWS * ROW_H + PAD)
+big:EnableMouseWheel(true)
+local function Cycle(d) mode = (mode - 1 + d) % #MODES + 1 end
+big:SetScript("OnMouseWheel", function(_, d) Cycle(-d) end)
+
+local title = big:CreateFontString(nil, "OVERLAY", "GameFontNormal"); title:SetPoint("TOPLEFT", PAD + 2, -7)
+local capTot = big:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall"); capTot:SetPoint("TOPRIGHT", -PAD - 2, -8); capTot:SetText("Total")
+local capRate = big:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall"); capRate:SetPoint("TOPRIGHT", -PAD - 2 - TOT_W, -8)
+
+local rows = {}
+for i = 1, MAX_ROWS do
+    local r = CreateFrame("StatusBar", nil, big)
+    r:SetStatusBarTexture(BAR); r:SetMinMaxValues(0, 1)
+    r:SetPoint("TOPLEFT", PAD, -HEAD_H - (i - 1) * ROW_H); r:SetPoint("TOPRIGHT", -PAD, -HEAD_H - (i - 1) * ROW_H)
+    r:SetHeight(ROW_H - 2)
+    r.name = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall"); r.name:SetPoint("LEFT", 2, 0)
+    r.tot = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall"); r.tot:SetPoint("RIGHT", -2, 0)
+    r.rate = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall"); r.rate:SetPoint("RIGHT", -2 - TOT_W, 0)
+    rows[i] = r
+end
+
+local function Fmt(v) return v >= 1e6 and format("%.2fm", v / 1e6) or v >= 1e3 and format("%.1fk", v / 1e3) or format("%d", v) end
+
+local function RefreshLive()
+    local hide = cfg.hide
+    for i = 1, 3 do if not hide[i] then cells[i]:SetText(Fmt(Rate(i))) end end
+    if not hide[4] then cells[4]:SetText(Fmt(max(ThreatRate(me), 0))) end
+    if hide[5] and hide[6] then return end
+    local lead, eta = Lead()
+    local c = not lead and HIGHLIGHT_FONT_COLOR or lead >= 0 and GREEN_FONT_COLOR or RED_FONT_COLOR
+    cells[5]:SetTextColor(c.r, c.g, c.b)
+    cells[5]:SetText(lead and (lead >= 0 and "+" or "-") .. Fmt(abs(lead)) or "--")
+    cells[6]:SetText(eta and eta < 100 and format("%ds", eta) or "--")
+end
+
+local function RefreshBig()
+    title:SetText(MODES[mode]); capRate:SetText("Avg " .. RATE[mode])
+    for _, r in ipairs(rows) do r:Hide() end
+    local class = roster[me] and roster[me].class
+    local list = {}
+    for g, p in pairs(roster) do
+        if p.class == class then list[#list + 1] = { g = g, name = p.name, v = Avg(mode, g) } end
+    end
+    table.sort(list, function(a, b) return a.v > b.v end)
+    local top = list[1] and list[1].v or 0
+    for i = 1, min(#list, MAX_ROWS) do
+        local rank = i
+        if i == MAX_ROWS then -- always show me: if I'm below the top rows, I take the last one
+            for j = i, #list do if list[j].g == me then rank = j end end
+        end
+        local e, r = list[rank], rows[i]
+        local c = RAID_CLASS_COLORS[class] or { r = .6, g = .6, b = .6 }
+        r:SetStatusBarColor(c.r, c.g, c.b, e.g == me and 1 or .55) -- my row is the solid one
+        r:SetValue(top > 0 and e.v / top or 0)
+        r.name:SetText(rank .. ". " .. e.name); r.rate:SetText(Fmt(e.v)); r.tot:SetText(Fmt(stat[mode][e.g] and stat[mode][e.g][1] or 0))
+        r:Show()
+    end
+end
+
+---------------------------------------------------------------- right-click menus (stock dropdown)
+local menu = CreateFrame("Frame", "PocketwatchMenu", UIParent, "UIDropDownMenuTemplate")
+local function Open(list) EasyMenu(list, menu, "cursor", 0, 0, "MENU") end
+local function LockItem(name)
+    return { text = "Lock position", isNotRadio = true, checked = cfg.lock[name],
+        func = function() cfg.lock[name] = not cfg.lock[name] or nil end }
+end
+
+live:SetScript("OnMouseUp", function(_, b)
+    if b ~= "RightButton" then return end
+    local list = { { text = "In-combat meter", isTitle = true, notCheckable = true } }
+    for i = 1, 6 do
+        list[#list + 1] = { text = RATE[i], isNotRadio = true, checked = not cfg.hide[i],
+            func = function() cfg.hide[i] = not cfg.hide[i] or nil; LayoutLive() end }
+    end
+    list[#list + 1] = LockItem("PocketwatchLive")
+    Open(list)
+end)
+
+big:SetScript("OnMouseUp", function(_, b)
+    if b ~= "RightButton" then return end
+    local list = { { text = "After-fight report", isTitle = true, notCheckable = true } }
+    for i, name in ipairs(MODES) do
+        list[#list + 1] = { text = name, checked = mode == i, func = function() mode = i end }
+    end
+    list[#list + 1] = LockItem("PocketwatchFight")
+    local sub = {}
+    for _, v in ipairs({ 10, 30, 60, 120, 0 }) do
+        sub[#sub + 1] = { text = v == 0 and "Never" or v .. " seconds", checked = cfg.timeout == v,
+            func = function() cfg.timeout = v; CloseDropDownMenus() end }
+    end
+    list[#list + 1] = { text = "Hide after combat", hasArrow = true, notCheckable = true, menuList = sub }
+    Open(list)
+end)
+
+---------------------------------------------------------------- settings: per character (SavedVariablesPerCharacter), per talent group
+local function LoadSpec()
+    PocketwatchDB = PocketwatchDB or {}
+    PocketwatchDB.spec = PocketwatchDB.spec or {}
+    local g = GetActiveTalentGroup() or 1
+    cfg = PocketwatchDB.spec[g]
+    if not cfg then
+        cfg = { hide = {}, lock = {}, timeout = 30 } -- timeout: seconds the report stays after combat; 0 = never hides
+        PocketwatchDB.spec[g] = cfg
+    end
+    for _, w in ipairs({ live, big }) do
+        local p = cfg[w:GetName()] or DEFAULT[w:GetName()]
+        w:ClearAllPoints(); w:SetPoint(p[1], UIParent, p[1], p[2], p[3])
+    end
+    LayoutLive()
+end
+
+---------------------------------------------------------------- driver (always shown, so it keeps sampling while the windows are hidden)
+local pinned, acc, lastCombat = false, 0, -999
+SLASH_POCKETWATCH1 = "/pw"
+SlashCmdList.POCKETWATCH = function() pinned = not pinned; print("Pocketwatch " .. (pinned and "pinned open: drag to move, /pw to release" or "released")) end
+
+local f = CreateFrame("Frame")
+f:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
+f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+    if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
+        if e == "SWING_DAMAGE" then Dmg(sg, sf, dg, a1, a6)
+        elseif DAMAGE[e] then Dmg(sg, sf, dg, a4, a9)
+        elseif HEAL[e] then Add(2, Owner(sg, sf), a4 - a5)
+        elseif AURA[e] and SHIELDS[a2] then shielder[dg] = Owner(sg, sf) end
+    elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
+        hasFight = true
+        for m = 1, 3 do wipe(buckets[m]); wipe(stat[m]); first[m] = nil end
+    elseif ev == "ADDON_LOADED" then
+        if ts ~= "Pocketwatch" then return end
+        LoadSpec()
+    elseif ev == "PLAYER_ENTERING_WORLD" then Scan(); LoadSpec() -- talents are only reliable now
+    elseif ev == "ACTIVE_TALENT_GROUP_CHANGED" then LoadSpec()
+    else Scan() end
+end)
+f:SetScript("OnUpdate", function(_, dt)
+    SampleThreat(dt)
+    acc = acc + dt; if acc < 0.2 then return end
+    acc = 0
+    local combat = UnitAffectingCombat("player")
+    if combat then lastCombat = GetTime() end
+    local t = cfg.timeout
+    local report = hasFight and not combat and (t == 0 or GetTime() - lastCombat < t)
+    if combat or pinned then live:Show(); RefreshLive() else live:Hide() end
+    if report or pinned then big:Show(); RefreshBig() else big:Hide() end
+end)
