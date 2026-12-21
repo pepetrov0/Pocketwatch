@@ -18,8 +18,10 @@ local roster, pets, shielder = {}, {}, {} -- guid -> {name, class, unit} / guid 
 local buckets = { {}, {}, {} } -- [mode][second] = amount, for me only: feeds the in-combat rolling rate
 local stat = { {}, {}, {} }    -- [mode][guid] = { total, active seconds, last active second }: feeds the after-fight window
 local first = {} -- [mode] = when my first amount of this fight arrived
-local me, hasFight
-local cfg -- settings of the active talent spec of this character: { hide, lock, timeout, everyone, [window name] = position }
+local me, hasFight, bossKilled
+local setup = false -- /pw setup: windows stay open for moving and settings, showing sample data out of combat
+local function Dummy() return setup and not UnitAffectingCombat("player") end
+local cfg -- settings of the active talent spec of this character: { hide, timeout, everyone, ..., [window name] = position }
 
 ---------------------------------------------------------------- roster
 local function Scan()
@@ -123,6 +125,15 @@ local function Lead()
     return mine - top, eta
 end
 
+-- a boss is a world-boss classification or a "??" level; a dead mob is still targetable by whoever had it, so look through our targets
+local function CheckBoss(g)
+    local units = { "target", "focus", "mouseover" }
+    for _, p in pairs(roster) do units[#units + 1] = p.unit .. "target" end
+    for _, u in ipairs(units) do
+        if UnitGUID(u) == g and (UnitClassification(u) == "worldboss" or UnitLevel(u) == -1) then bossKilled = true; return end
+    end
+end
+
 -- arg layout: swing amount/absorbed = a1/a6, spell damage = a4/a9, heal amount/overheal = a4/a5
 local function Dmg(sg, sf, dg, amount, absorbed)
     Add(1, Owner(sg, sf), amount)
@@ -152,7 +163,7 @@ local function Frame(name, x, y, width, height)
     w:SetBackdropBorderColor(TOOLTIP_DEFAULT_COLOR.r, TOOLTIP_DEFAULT_COLOR.g, TOOLTIP_DEFAULT_COLOR.b)
     w:SetMovable(true); w:EnableMouse(true); w:RegisterForDrag("LeftButton")
     w:SetClampedToScreen(true); w:Hide()
-    w:SetScript("OnDragStart", function(self) if not cfg.lock[name] then self:StartMoving() end end)
+    w:SetScript("OnDragStart", function(self) if setup then self:StartMoving() end end)
     w:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
         local p, _, _, px, py = self:GetPoint()
@@ -164,23 +175,29 @@ end
 -- in combat: me only, four rates
 local CELL, ROW_H, HEAD_H = 44, 16, 24
 local live = Frame("PocketwatchLive", 0, -120, 6 * CELL + 2 * PAD, 38)
+live:EnableMouse(false)
 local cells, caps = {}, {}
 for i = 1, 6 do
     cells[i] = live:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     caps[i] = live:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    caps[i]:SetPoint("TOP", cells[i], "BOTTOM", 0, -1); caps[i]:SetText(RATE[i])
+    caps[i]:SetText(RATE[i])
 end
+local Scale -- (window, "num"/"lbl") -> how much bigger than the default the chosen font size is; defined with the fonts
 local function LayoutLive() -- only the numbers I chose to show, packed left, window shrinks to fit
     local n = 0
+    local CELL = CELL * max(Scale("live", "num"), Scale("live", "lbl")) -- columns grow with the text
     for i = 1, 6 do
         if cfg.hide[i] then cells[i]:Hide(); caps[i]:Hide()
         else
             n = n + 1
-            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (n - .5) * CELL, -8)
+            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (n - .5) * CELL, -PAD)
+            caps[i]:ClearAllPoints(); caps[i]:SetPoint("BOTTOM", live, "BOTTOMLEFT", PAD + (n - .5) * CELL, PAD) -- pinned to the bottom: same margin as the top
             cells[i]:Show(); caps[i]:Show()
         end
     end
     live:SetWidth(max(n, 1) * CELL + 2 * PAD)
+    -- rows are pinned top and bottom, so any error in this estimate only widens the gap between them
+    live:SetHeight(2 * PAD + 1.05 * (select(2, cells[1]:GetFont()) + select(2, caps[1]:GetFont())))
 end
 
 -- out of combat: the whole group's class, total and average rate over active time
@@ -209,6 +226,11 @@ local function Fmt(v) return v >= 1e6 and format("%.2fm", v / 1e6) or v >= 1e3 a
 
 local function RefreshLive()
     local hide = cfg.hide
+    if Dummy() then
+        for i, t in ipairs({ "12.3k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" }) do cells[i]:SetText(t) end
+        cells[5]:SetTextColor(GREEN_FONT_COLOR.r, GREEN_FONT_COLOR.g, GREEN_FONT_COLOR.b)
+        return
+    end
     for i = 1, 3 do if not hide[i] then cells[i]:SetText(Fmt(Rate(i))) end end
     if not hide[4] then cells[4]:SetText(Fmt(max(ThreatRate(me), 0))) end
     if hide[5] and hide[6] then return end
@@ -216,7 +238,7 @@ local function RefreshLive()
     local c = not lead and HIGHLIGHT_FONT_COLOR or lead >= 0 and GREEN_FONT_COLOR or RED_FONT_COLOR
     cells[5]:SetTextColor(c.r, c.g, c.b)
     cells[5]:SetText(lead and (lead >= 0 and "+" or "-") .. Fmt(abs(lead)) or "--")
-    cells[6]:SetText(eta and eta < 100 and format("%ds", eta) or "--")
+    cells[6]:SetText(eta and eta < 100 and format("%s%ds", lead >= 0 and "+" or "-", eta) or "--") -- same sign as Lead: + I am on top, - someone is ahead
 end
 
 local function RefreshBig()
@@ -226,6 +248,13 @@ local function RefreshBig()
     local list = {}
     for g, p in pairs(roster) do
         if cfg.everyone or p.class == class then list[#list + 1] = { g = g, name = p.name, class = p.class, v = Avg(mode, g) } end
+    end
+    if Dummy() then
+        list = {}
+        for i, c in ipairs({ "WARRIOR", "MAGE", "ROGUE", "PRIEST", "HUNTER" }) do
+            list[i] = { name = "Player" .. i, class = c, v = 12000 - i * 1800, t = (12000 - i * 1800) * 40 }
+        end
+        list[1].g = me -- the solid "me" row
     end
     table.sort(list, function(a, b) return a.v > b.v end)
     local top = list[1] and list[1].v or 0
@@ -238,18 +267,87 @@ local function RefreshBig()
         local c = RAID_CLASS_COLORS[e.class] or { r = .6, g = .6, b = .6 }
         r:SetStatusBarColor(c.r, c.g, c.b, e.g == me and 1 or .55) -- my row is the solid one
         r:SetValue(top > 0 and e.v / top or 0)
-        r.name:SetText(rank .. ". " .. e.name); r.rate:SetText(Fmt(e.v)); r.tot:SetText(Fmt(stat[mode][e.g] and stat[mode][e.g][1] or 0))
+        r.name:SetText(rank .. ". " .. e.name); r.rate:SetText(Fmt(e.v)); r.tot:SetText(Fmt(e.t or stat[mode][e.g] and stat[mode][e.g][1] or 0))
         r:Show()
     end
+end
+
+---------------------------------------------------------------- fonts: numbers and labels each get face (default/combat), size, outline
+local GROUPS = { live = { num = {}, lbl = {} }, rep = { num = {}, lbl = {} } } -- window -> numbers / labels
+local function Grp(w, k, ...) for _, fs in ipairs({ ... }) do table.insert(GROUPS[w][k], fs) end end
+Grp("live", "num", unpack(cells)); Grp("live", "lbl", unpack(caps))
+Grp("rep", "lbl", title, capTot, capRate)
+for _, r in ipairs(rows) do Grp("rep", "num", r.rate, r.tot); Grp("rep", "lbl", r.name) end
+for _, w in pairs(GROUPS) do
+    for _, g in pairs(w) do
+        for _, fs in ipairs(g) do fs.baseFont, fs.baseSize = fs:GetFont() end
+    end
+end
+
+local function FontOpt(w, k) -- settings from older versions lack them
+    cfg.font = cfg.font or {}
+    cfg.font[w] = cfg.font[w] or {}
+    cfg.font[w][k] = cfg.font[w][k] or { combat = k == "num" or nil }
+    return cfg.font[w][k]
+end
+
+function Scale(w, k)
+    local o, fs = FontOpt(w, k), GROUPS[w][k][1]
+    return (o.size or fs.baseSize) / fs.baseSize
+end
+
+local function LayoutBig() -- header, rows, columns and width all follow the report's font sizes
+    local kn, kl = Scale("rep", "num"), Scale("rep", "lbl")
+    local k = max(kn, kl)
+    local headH, rowH, totW = HEAD_H * kl, ROW_H * k, TOT_W * kn
+    local gap = cfg.gap or 0
+    big:SetSize(240 * k, headH + MAX_ROWS * (rowH + gap) + PAD)
+    title:SetPoint("TOPLEFT", PAD + 2, -7 * kl)
+    capTot:SetPoint("TOPRIGHT", -PAD - 2, -8 * kl)
+    capRate:SetPoint("TOPRIGHT", -PAD - 2 - totW, -8 * kl)
+    for i, r in ipairs(rows) do
+        local y = -headH - (i - 1) * (rowH + gap)
+        r:ClearAllPoints(); r:SetPoint("TOPLEFT", PAD, y); r:SetPoint("TOPRIGHT", -PAD, y)
+        r:SetHeight(rowH)
+        r.rate:ClearAllPoints(); r.rate:SetPoint("RIGHT", -2 - totW, 0)
+    end
+end
+
+local function ApplyFonts()
+    local E = ElvUI and ElvUI[1]
+    local combat = E and E.media.combatFont or DAMAGE_TEXT_FONT
+    for w, ks in pairs(GROUPS) do
+        for k, g in pairs(ks) do
+            local o = FontOpt(w, k)
+            for _, fs in ipairs(g) do fs:SetFont(o.combat and combat or fs.baseFont, o.size or fs.baseSize, o.outline) end
+        end
+    end
+    LayoutLive(); LayoutBig()
+end
+
+local function FontMenu(w, k, text) -- three entries, each a one-level submenu (ElvUI skins no deeper)
+    local o = FontOpt(w, k)
+    local function Set(field, v) return function() o[field] = v; ApplyFonts(); CloseDropDownMenus() end end
+    local face = {
+        { text = "Default", isNotRadio = true, checked = not o.combat, func = Set("combat", nil) },
+        { text = "Combat", isNotRadio = true, checked = o.combat, func = Set("combat", true) },
+    }
+    local size = { { text = "Default", isNotRadio = true, checked = not o.size, func = Set("size", nil) } }
+    for _, v in ipairs({ 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32 }) do
+        size[#size + 1] = { text = v, isNotRadio = true, checked = o.size == v, func = Set("size", v) }
+    end
+    local outline = {}
+    for _, e in ipairs({ { "None" }, { "Outline", "OUTLINE" }, { "Thick", "THICKOUTLINE" } }) do
+        outline[#outline + 1] = { text = e[1], isNotRadio = true, checked = o.outline == e[2], func = Set("outline", e[2]) }
+    end
+    return { text = text .. " face", hasArrow = true, notCheckable = true, menuList = face },
+        { text = text .. " size", hasArrow = true, notCheckable = true, menuList = size },
+        { text = text .. " outline", hasArrow = true, notCheckable = true, menuList = outline }
 end
 
 ---------------------------------------------------------------- right-click menus (stock dropdown)
 local menu = CreateFrame("Frame", "PocketwatchMenu", UIParent, "UIDropDownMenuTemplate")
 local function Open(list) EasyMenu(list, menu, "cursor", 0, 0, "MENU") end
-local function LockItem(name)
-    return { text = "Lock position", isNotRadio = true, checked = cfg.lock[name],
-        func = function() cfg.lock[name] = not cfg.lock[name] or nil end }
-end
 
 live:SetScript("OnMouseUp", function(_, b)
     if b ~= "RightButton" then return end
@@ -258,27 +356,42 @@ live:SetScript("OnMouseUp", function(_, b)
         list[#list + 1] = { text = RATE[i], isNotRadio = true, checked = not cfg.hide[i],
             func = function() cfg.hide[i] = not cfg.hide[i] or nil; LayoutLive() end }
     end
-    list[#list + 1] = LockItem("PocketwatchLive")
+    local sub = {}
+    for _, v in ipairs({ 0, 5, 15, 30, 60 }) do
+        sub[#sub + 1] = { text = v == 0 and "Off" or v .. " seconds", isNotRadio = true, checked = (cfg.linger or 0) == v,
+            func = function() cfg.linger = v > 0 and v or nil; CloseDropDownMenus() end }
+    end
+    list[#list + 1] = { text = "Stay after combat", hasArrow = true, notCheckable = true, menuList = sub }
+    for _, k in ipairs({ "num", "lbl" }) do for _, e in ipairs({ FontMenu("live", k, k == "num" and "Number" or "Label") }) do list[#list + 1] = e end end
     Open(list)
 end)
 
 big:SetScript("OnMouseUp", function(_, b)
     if b ~= "RightButton" then return end
-    -- top: what the report shows (one at a time); bottom: settings that apply to the whole report
+    -- top: what the report shows (one at a time); below: settings
     local list = { { text = "Show", isTitle = true, notCheckable = true } }
     for i, name in ipairs(MODES) do
-        list[#list + 1] = { text = name, checked = mode == i, func = function() mode = i end }
+        list[#list + 1] = { text = name, isNotRadio = true, checked = mode == i, func = function() mode = i end }
     end
-    list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
     list[#list + 1] = { text = "Whole group", isNotRadio = true, checked = cfg.everyone,
         func = function() cfg.everyone = not cfg.everyone or nil end }
-    list[#list + 1] = LockItem("PocketwatchFight")
+    if not setup then Open(list); return end -- the rest is only for setting up, during /pw setup
+    list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
+    list[#list + 1] = { text = "Boss kills only", isNotRadio = true, checked = not cfg.anyFight,
+        func = function() cfg.anyFight = not cfg.anyFight or nil end }
     local sub = {}
     for _, v in ipairs({ 10, 30, 60, 120, 0 }) do
-        sub[#sub + 1] = { text = v == 0 and "Never" or v .. " seconds", checked = cfg.timeout == v,
+        sub[#sub + 1] = { text = v == 0 and "Never" or v .. " seconds", isNotRadio = true, checked = cfg.timeout == v,
             func = function() cfg.timeout = v; CloseDropDownMenus() end }
     end
     list[#list + 1] = { text = "Hide after combat", hasArrow = true, notCheckable = true, menuList = sub }
+    local gaps = {}
+    for v = 0, 5 do
+        gaps[#gaps + 1] = { text = v .. " px", isNotRadio = true, checked = (cfg.gap or 0) == v,
+            func = function() cfg.gap = v > 0 and v or nil; LayoutBig(); CloseDropDownMenus() end }
+    end
+    list[#list + 1] = { text = "Bar gap", hasArrow = true, notCheckable = true, menuList = gaps }
+    for _, k in ipairs({ "num", "lbl" }) do for _, e in ipairs({ FontMenu("rep", k, k == "num" and "Number" or "Label") }) do list[#list + 1] = e end end
     Open(list)
 end)
 
@@ -289,34 +402,35 @@ local function LoadSpec()
     local g = GetActiveTalentGroup() or 1
     cfg = PocketwatchDB.spec[g]
     if not cfg then
-        cfg = { hide = {}, lock = {}, timeout = 30 } -- timeout: seconds the report stays after combat; 0 = never hides
+        cfg = { hide = {}, timeout = 30 } -- timeout: seconds the report stays after combat; 0 = never hides
         PocketwatchDB.spec[g] = cfg
     end
     for _, w in ipairs({ live, big }) do
         local p = cfg[w:GetName()] or DEFAULT[w:GetName()]
         w:ClearAllPoints(); w:SetPoint(p[1], UIParent, p[1], p[2], p[3])
     end
+    ApplyFonts()
     LayoutLive()
 end
 
 ---------------------------------------------------------------- driver (always shown, so it keeps sampling while the windows are hidden)
-local pinned, acc, lastCombat = false, 0, -999
+local acc, lastCombat = 0, -999
 
 local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
 
 local function Status()
     local t = cfg.timeout
-    Log(string.format("report shows %s for %s, and hides %s. Pinned open: %s.",
+    Log(string.format("report shows %s for %s, and hides %s. Setup mode: %s.",
         MODES[mode], cfg.everyone and "the whole group" or "your class",
-        t == 0 and "never" or "after " .. t .. "s", OnOff(pinned)))
-    Log(string.format("locked: in-combat meter %s, report %s.", OnOff(cfg.lock.PocketwatchLive), OnOff(cfg.lock.PocketwatchFight)))
+        t == 0 and "never" or "after " .. t .. "s", OnOff(setup)))
+    Log("report shows after: " .. (cfg.anyFight and "any fight" or "boss kills only") .. ".")
 end
 
 local function PrintHelp()
     Log("commands:")
-    DEFAULT_CHAT_FRAME:AddMessage("  /pw pin  - keep both windows open to move them, again to release")
+    DEFAULT_CHAT_FRAME:AddMessage("  /pw setup  - open both windows with sample data to move them and change all settings, again to leave")
     DEFAULT_CHAT_FRAME:AddMessage("  /pw status  - show current settings")
-    DEFAULT_CHAT_FRAME:AddMessage("  right-click a window for its options")
+    DEFAULT_CHAT_FRAME:AddMessage("  right-click the report to choose what it shows")
 end
 
 SLASH_POCKETWATCH1 = "/pocketwatch"
@@ -324,15 +438,23 @@ SLASH_POCKETWATCH2 = "/pw"
 SlashCmdList["POCKETWATCH"] = function(msg)
     if not cfg then return end
     local cmd = strlower(strtrim(msg or ""))
-    if cmd == "pin" then
-        pinned = not pinned
-        Log("pinned open: " .. OnOff(pinned) .. (pinned and ". Drag to move, /pw pin again to release." or "."))
+    if cmd == "setup" then
+        setup = not setup
+        live:EnableMouse(setup) -- the live window ignores the mouse except while setup
+        Log("setup mode: " .. OnOff(setup) .. (setup and ". Drag to move, /pw setup again to release." or "."))
     elseif cmd == "status" then
         Status()
     else
         Status()
         PrintHelp()
     end
+end
+
+local function SkinElvUI() -- ElvUI loads first (alphabetical)
+    local E = ElvUI and ElvUI[1]
+    if not (E and live.SetTemplate) then return end
+    live:SetTemplate("Transparent"); big:SetTemplate("Transparent")
+    for _, r in ipairs(rows) do r:SetStatusBarTexture(E.media.normTex) end
 end
 
 local f = CreateFrame("Frame")
@@ -342,16 +464,21 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
         if e == "SWING_DAMAGE" then Dmg(sg, sf, dg, a1, a6)
         elseif DAMAGE[e] then Dmg(sg, sf, dg, a4, a9)
+        elseif e == "UNIT_DIED" then CheckBoss(dg)
         elseif HEAL[e] then Add(2, Owner(sg, sf), a4 - a5)
         elseif AURA[e] and SHIELDS[a2] then shielder[dg] = Owner(sg, sf) end
     elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
-        hasFight = true
+        hasFight = true; bossKilled = nil
         for m = 1, 3 do wipe(buckets[m]); wipe(stat[m]); first[m] = nil end
     elseif ev == "ADDON_LOADED" then
         if ts ~= "Pocketwatch" then return end
+        SkinElvUI()
         LoadSpec()
         LogLoad("/pw for commands.")
-    elseif ev == "PLAYER_ENTERING_WORLD" then Scan(); LoadSpec() -- talents are only reliable now
+    elseif ev == "PLAYER_ENTERING_WORLD" then
+        Scan(); LoadSpec() -- talents are only reliable now
+        -- ElvUI skins buttons that exist when a menu initializes; our size list is long, so make them up front
+        if UIDROPDOWNMENU_MAXBUTTONS < 20 then UIDropDownMenu_CreateFrames(2, 20); UIDropDownMenu_InitializeHelper(menu) end
     elseif ev == "ACTIVE_TALENT_GROUP_CHANGED" then LoadSpec()
     else Scan() end
 end)
@@ -362,7 +489,7 @@ f:SetScript("OnUpdate", function(_, dt)
     local combat = UnitAffectingCombat("player")
     if combat then lastCombat = GetTime() end
     local t = cfg.timeout
-    local report = hasFight and not combat and (t == 0 or GetTime() - lastCombat < t)
-    if combat or pinned then live:Show(); RefreshLive() else live:Hide() end
-    if report or pinned then big:Show(); RefreshBig() else big:Hide() end
+    local report = hasFight and not combat and (cfg.anyFight or bossKilled) and (t == 0 or GetTime() - lastCombat < t)
+    if combat or setup or cfg.linger and GetTime() - lastCombat < cfg.linger then live:Show(); RefreshLive() else live:Hide() end
+    if report or setup then big:Show(); RefreshBig() else big:Hide() end
 end)
