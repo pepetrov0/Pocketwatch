@@ -2,7 +2,7 @@
 ## Title: Pocketwatch
 ## Notes: Tiny personal meter: a rolling DPS, HPS, DTPS, TPS and threat lead while in combat, and a ranked report of totals and average rates after it. Use /pw.
 ## Author: Petar Petrov
-## Version: 0.1.0
+## Version: 1.0.0
 ## SavedVariablesPerCharacter: PocketwatchDB
 
 Pocketwatch.lua
