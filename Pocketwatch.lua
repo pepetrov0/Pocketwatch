@@ -1,3 +1,8 @@
+local TAG = "|cff33ff99Pocketwatch|r"
+local ADDON_VERSION = GetAddOnMetadata("Pocketwatch", "Version") or "?"
+local function Log(msg) DEFAULT_CHAT_FRAME:AddMessage(TAG .. " " .. msg) end
+local function LogLoad(hint) Log("v" .. ADDON_VERSION .. " loaded." .. (hint and (" " .. hint) or "")) end
+
 local WINDOW, MAX_ROWS = 30, 5 -- seconds of rolling average in combat; rows in the after-fight window
 local MODES = { "Damage", "Healing", "Damage Taken" }
 local RATE = { "DPS", "HPS", "DTPS", "TPS", "Lead", "Catch" } -- the last three exist only in the combat window
@@ -296,8 +301,39 @@ end
 
 ---------------------------------------------------------------- driver (always shown, so it keeps sampling while the windows are hidden)
 local pinned, acc, lastCombat = false, 0, -999
-SLASH_POCKETWATCH1 = "/pw"
-SlashCmdList.POCKETWATCH = function() pinned = not pinned; print("Pocketwatch " .. (pinned and "pinned open: drag to move, /pw to release" or "released")) end
+
+local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
+
+local function Status()
+    local t = cfg.timeout
+    Log(string.format("report shows %s for %s, and hides %s. Pinned open: %s.",
+        MODES[mode], cfg.everyone and "the whole group" or "your class",
+        t == 0 and "never" or "after " .. t .. "s", OnOff(pinned)))
+    Log(string.format("locked: in-combat meter %s, report %s.", OnOff(cfg.lock.PocketwatchLive), OnOff(cfg.lock.PocketwatchFight)))
+end
+
+local function PrintHelp()
+    Log("commands:")
+    DEFAULT_CHAT_FRAME:AddMessage("  /pw pin  - keep both windows open to move them, again to release")
+    DEFAULT_CHAT_FRAME:AddMessage("  /pw status  - show current settings")
+    DEFAULT_CHAT_FRAME:AddMessage("  right-click a window for its options")
+end
+
+SLASH_POCKETWATCH1 = "/pocketwatch"
+SLASH_POCKETWATCH2 = "/pw"
+SlashCmdList["POCKETWATCH"] = function(msg)
+    if not cfg then return end
+    local cmd = strlower(strtrim(msg or ""))
+    if cmd == "pin" then
+        pinned = not pinned
+        Log("pinned open: " .. OnOff(pinned) .. (pinned and ". Drag to move, /pw pin again to release." or "."))
+    elseif cmd == "status" then
+        Status()
+    else
+        Status()
+        PrintHelp()
+    end
+end
 
 local f = CreateFrame("Frame")
 f:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
@@ -314,6 +350,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     elseif ev == "ADDON_LOADED" then
         if ts ~= "Pocketwatch" then return end
         LoadSpec()
+        LogLoad("/pw for commands.")
     elseif ev == "PLAYER_ENTERING_WORLD" then Scan(); LoadSpec() -- talents are only reliable now
     elseif ev == "ACTIVE_TALENT_GROUP_CHANGED" then LoadSpec()
     else Scan() end
