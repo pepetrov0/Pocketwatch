@@ -17,8 +17,8 @@ end
 local roster, pets, shielder = {}, {}, {} -- guid -> {name, class, unit} / guid -> owner guid / victim guid -> caster guid
 local buckets = { {}, {}, {} } -- [mode][second] = amount, for me only: feeds the in-combat rolling rate
 local stat = { {}, {}, {} }    -- [mode][guid] = { total, active seconds, last active second }: feeds the after-fight window
-local first = {} -- [mode] = when my first amount of this fight arrived
 local me, hasFight, bossKilled
+local dirty = true -- the report must be redrawn; out of combat nothing else changes it
 local setup = false -- /pw setup: windows stay open for moving and settings, showing sample data out of combat
 local function Dummy() return setup and not UnitAffectingCombat("player") end
 local cfg -- settings of the active talent spec of this character: { hide, timeout, everyone, ..., [window name] = position }
@@ -41,6 +41,7 @@ local function Scan()
     end
     me = UnitGUID("player")
     if not roster[me] then AddMember("player", "pet") end
+    dirty = true
 end
 
 local function Owner(g, flags)
@@ -57,17 +58,13 @@ local function Add(m, g, amount)
     local s = stat[m][g]; if not s then s = { 0, 0, 0 }; stat[m][g] = s end
     s[1] = s[1] + amount
     if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end -- a second counts as active if anything happened in it
-    if g == me then
-        buckets[m][b] = (buckets[m][b] or 0) + amount
-        first[m] = first[m] or GetTime()
-    end
+    if g == me then buckets[m][b] = (buckets[m][b] or 0) + amount end
 end
 
-local function Rate(m) -- my rolling rate
-    local t, sum, cutoff = buckets[m], 0, floor(GetTime()) - WINDOW
-    for b, v in pairs(t) do if b > cutoff then sum = sum + v else t[b] = nil end end
-    -- until WINDOW seconds have passed, divide by the time since my first amount (min 3s so one hit can't spike it)
-    return sum / max(3, min(WINDOW, GetTime() - (first[m] or 0)))
+local function Rate(m) -- my rolling rate over the active seconds of the window, like the report: idle seconds don't count
+    local t, sum, n, cutoff = buckets[m], 0, 0, floor(GetTime()) - WINDOW
+    for b, v in pairs(t) do if b > cutoff then sum = sum + v; n = n + 1 else t[b] = nil end end
+    return sum / max(3, n) -- min 3s so one hit can't spike it
 end
 
 local function Avg(m, g) local s = stat[m][g]; return s and s[2] > 0 and s[1] / s[2] or 0 end
@@ -146,9 +143,19 @@ local function Dmg(sg, sf, dg, amount, absorbed)
     end
 end
 
-local DAMAGE = { SPELL_DAMAGE = 1, RANGE_DAMAGE = 1, SPELL_PERIODIC_DAMAGE = 1, DAMAGE_SHIELD = 1 }
-local HEAL = { SPELL_HEAL = 1, SPELL_PERIODIC_HEAL = 1 }
-local AURA = { SPELL_AURA_APPLIED = 1, SPELL_AURA_REFRESH = 1 }
+-- combat log handlers by event, called with sg, sn, sf, dg, dn, df, a1..a9 (every raid event passes through here: one lookup, no chain)
+local function OnSwing(sg, _, sf, dg, _, _, a1, _, _, _, _, a6) Dmg(sg, sf, dg, a1, a6) end
+local function OnSpellDamage(sg, _, sf, dg, _, _, _, _, _, a4, _, _, _, _, a9) Dmg(sg, sf, dg, a4, a9) end
+local function OnHeal(sg, _, sf, _, _, _, _, _, _, a4, a5) Add(2, Owner(sg, sf), a4 - a5) end
+local function OnAura(sg, _, sf, dg, _, _, _, a2) if SHIELDS[a2] then shielder[dg] = Owner(sg, sf) end end
+local function OnDied(_, _, _, dg) CheckBoss(dg) end
+local CLEU = {
+    SWING_DAMAGE = OnSwing,
+    SPELL_DAMAGE = OnSpellDamage, RANGE_DAMAGE = OnSpellDamage, SPELL_PERIODIC_DAMAGE = OnSpellDamage, DAMAGE_SHIELD = OnSpellDamage,
+    SPELL_HEAL = OnHeal, SPELL_PERIODIC_HEAL = OnHeal,
+    SPELL_AURA_APPLIED = OnAura, SPELL_AURA_REFRESH = OnAura,
+    UNIT_DIED = OnDied,
+}
 
 ---------------------------------------------------------------- UI: stock tooltip frame, stock fonts and status bar texture
 local BAR = "Interface\\TargetingFrame\\UI-StatusBar"
@@ -206,7 +213,7 @@ end
 -- out of combat: the whole group's class, total and average rate over active time
 local big = Frame("PocketwatchFight", 0, 0, 240, HEAD_H + MAX_ROWS * ROW_H + PAD)
 big:EnableMouseWheel(true)
-local function Cycle(d) mode = (mode - 1 + d) % #MODES + 1 end
+local function Cycle(d) mode = (mode - 1 + d) % #MODES + 1; dirty = true end
 big:SetScript("OnMouseWheel", function(_, d) Cycle(-d) end)
 
 local title = big:CreateFontString(nil, "OVERLAY", "GameFontNormal"); title:SetPoint("TOPLEFT", PAD + 2, -7)
@@ -227,23 +234,25 @@ end
 
 local function Fmt(v) return v >= 1e6 and format("%.2fm", v / 1e6) or v >= 1e3 and format("%.1fk", v / 1e3) or format("%d", v) end
 
+local function Put(fs, text) if fs.last ~= text then fs.last = text; fs:SetText(text) end end -- SetText only when it changed
+
 local SAMPLE_LIVE = { "12.3k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" }
 
 local function RefreshLive()
     local hide = cfg.hide
     if Dummy() then
-        for i, t in ipairs(SAMPLE_LIVE) do cells[i]:SetText(t) end
-        cells[5]:SetTextColor(GREEN_FONT_COLOR.r, GREEN_FONT_COLOR.g, GREEN_FONT_COLOR.b)
+        for i, t in ipairs(SAMPLE_LIVE) do Put(cells[i], t) end
+        cells[5]:SetTextColor(GREEN_FONT_COLOR.r, GREEN_FONT_COLOR.g, GREEN_FONT_COLOR.b); cells[5].color = GREEN_FONT_COLOR
         return
     end
-    for i = 1, 3 do if not hide[i] then cells[i]:SetText(Fmt(Rate(i))) end end
-    if not hide[4] then cells[4]:SetText(Fmt(max(ThreatRate(me), 0))) end
+    for i = 1, 3 do if not hide[i] then Put(cells[i], Fmt(Rate(i))) end end
+    if not hide[4] then Put(cells[4], Fmt(max(ThreatRate(me), 0))) end
     if hide[5] and hide[6] then return end
     local lead, eta = Lead()
     local c = not lead and HIGHLIGHT_FONT_COLOR or lead >= 0 and GREEN_FONT_COLOR or RED_FONT_COLOR
-    cells[5]:SetTextColor(c.r, c.g, c.b)
-    cells[5]:SetText(lead and (lead >= 0 and "+" or "-") .. Fmt(abs(lead)) or "--")
-    cells[6]:SetText(eta and eta < 100 and format("%s%ds", lead >= 0 and "+" or "-", eta) or "--") -- same sign as Lead: + I am on top, - someone is ahead
+    if cells[5].color ~= c then cells[5].color = c; cells[5]:SetTextColor(c.r, c.g, c.b) end
+    Put(cells[5], lead and (lead >= 0 and "+" or "-") .. Fmt(abs(lead)) or "--")
+    Put(cells[6], eta and eta < 100 and format("%s%ds", lead >= 0 and "+" or "-", eta) or "--") -- same sign as Lead: + I am on top, - someone is ahead
 end
 
 local SAMPLE = {} -- setup mode rows
@@ -254,7 +263,7 @@ local list, pool = {}, {} -- sorted rows / their reusable entry tables, so the 5
 local function ByValue(a, b) return a.v > b.v end
 
 local function RefreshBig()
-    title:SetText(MODES[mode]); capRate:SetText("Avg " .. RATE[mode])
+    Put(title, MODES[mode]); Put(capRate, "Avg " .. RATE[mode])
     for _, r in ipairs(rows) do r:Hide() end
     local n = 0
     if Dummy() then
@@ -284,7 +293,7 @@ local function RefreshBig()
         local c = RAID_CLASS_COLORS[e.class] or { r = .6, g = .6, b = .6 }
         r:SetStatusBarColor(c.r, c.g, c.b, e.g == me and 1 or .55) -- my row is the solid one
         r:SetValue(top > 0 and e.v / top or 0)
-        r.name:SetText(rank .. ". " .. e.name); r.rate:SetText(Fmt(e.v)); r.tot:SetText(Fmt(e.t or stat[mode][e.g] and stat[mode][e.g][1] or 0))
+        Put(r.name, rank .. ". " .. e.name); Put(r.rate, Fmt(e.v)); Put(r.tot, Fmt(e.t or stat[mode][e.g] and stat[mode][e.g][1] or 0))
         r:Show()
     end
 end
@@ -395,10 +404,10 @@ big:SetScript("OnMouseUp", function(_, b)
     -- top: what the report shows (one at a time); below: settings
     local list = { { text = "Show", isTitle = true, notCheckable = true } }
     for i, name in ipairs(MODES) do
-        list[#list + 1] = { text = name, isNotRadio = true, checked = mode == i, func = function() mode = i end }
+        list[#list + 1] = { text = name, isNotRadio = true, checked = mode == i, func = function() mode = i; dirty = true end }
     end
     list[#list + 1] = { text = "Whole group", isNotRadio = true, checked = cfg.everyone,
-        func = function() cfg.everyone = not cfg.everyone or nil end }
+        func = function() cfg.everyone = not cfg.everyone or nil; dirty = true end }
     if not setup then Open(list); return end -- the rest is only for setting up, during /pw setup
     list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
     list[#list + 1] = { text = "Boss kills only", isNotRadio = true, checked = not cfg.anyFight,
@@ -435,9 +444,11 @@ local function LoadSpec()
     end
     ApplyFonts()
     LayoutLive()
+    dirty = true
 end
 
 ---------------------------------------------------------------- driver (always shown, so it keeps sampling while the windows are hidden)
+local TICK = 0.5 -- seconds between refreshes
 local acc, lastCombat = 0, -999
 
 local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
@@ -463,7 +474,7 @@ SlashCmdList["POCKETWATCH"] = function(msg)
     if not cfg then return end
     local cmd = strlower(strtrim(msg or ""))
     if cmd == "setup" then
-        setup = not setup
+        setup = not setup; dirty = true
         live:EnableMouse(setup) -- the live window ignores the mouse except while setup
         Log("setup mode: " .. OnOff(setup) .. (setup and ". Drag to move, /pw setup again to release." or "."))
     elseif cmd == "status" then
@@ -483,17 +494,16 @@ end
 
 local f = CreateFrame("Frame")
 f:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
+for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
 f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9)
     if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
-        if e == "SWING_DAMAGE" then Dmg(sg, sf, dg, a1, a6)
-        elseif DAMAGE[e] then Dmg(sg, sf, dg, a4, a9)
-        elseif e == "UNIT_DIED" then CheckBoss(dg)
-        elseif HEAL[e] then Add(2, Owner(sg, sf), a4 - a5)
-        elseif AURA[e] and SHIELDS[a2] then shielder[dg] = Owner(sg, sf) end
+        local h = CLEU[e]; if h then h(sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9) end
+    elseif ev == "PLAYER_REGEN_ENABLED" then
+        lastCombat = GetTime(); dirty = true; acc = TICK -- final numbers: redraw now
     elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
-        hasFight = true; bossKilled = nil
-        for m = 1, 3 do wipe(buckets[m]); wipe(stat[m]); first[m] = nil end
+        hasFight = true; bossKilled = nil; acc = TICK
+        for m = 1, 3 do wipe(buckets[m]); wipe(stat[m]) end
+        wipe(hist)
     elseif ev == "ADDON_LOADED" then
         if ts ~= "Pocketwatch" then return end
         SkinElvUI()
@@ -507,13 +517,19 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     else Scan() end
 end)
 f:SetScript("OnUpdate", function(_, dt)
-    SampleThreat(dt)
-    acc = acc + dt; if acc < 0.2 then return end
+    acc = acc + dt; if acc < TICK then return end
+    local elapsed, now, hide = acc, GetTime(), cfg.hide
     acc = 0
     local combat = UnitAffectingCombat("player")
-    if combat then lastCombat = GetTime() end
+    if combat then
+        lastCombat = now
+        if not (hide[4] and hide[5] and hide[6]) then SampleThreat(elapsed) end -- threat is only sampled while a threat number is shown
+    end
     local t = cfg.timeout
-    local report = hasFight and not combat and (cfg.anyFight or bossKilled) and (t == 0 or GetTime() - lastCombat < t)
-    if combat or setup or cfg.linger and GetTime() - lastCombat < cfg.linger then live:Show(); RefreshLive() else live:Hide() end
-    if report or setup then big:Show(); RefreshBig() else big:Hide() end
+    local report = hasFight and not combat and (cfg.anyFight or bossKilled) and (t == 0 or now - lastCombat < t)
+    if combat or setup or cfg.linger and now - lastCombat < cfg.linger then live:Show(); RefreshLive() else live:Hide() end
+    if report or setup then
+        if not big:IsShown() then big:Show(); dirty = true end
+        if dirty or combat or now - lastCombat < 2 then dirty = false; RefreshBig() end -- 2s: late log events after combat ends
+    else big:Hide() end
 end)
