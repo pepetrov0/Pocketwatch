@@ -15,7 +15,7 @@ local mode = 1
 
 -- absorb shields by spell id (Skada's list: potions, trinkets, items, boss shields, talents), the damage they soak is credited to their caster as healing
 -- { prio: which soaks first when several are up, as the server does; only: the one damage school it covers; skip: the one it never covers; none: damage of this school is not credited at all }
-local SHIELDS = {}
+local SHIELDS, PLAIN = {}, { 9 } -- PLAIN: one rule table shared by every shield without special rules
 for _, id in ipairs({
     48707, 51052, 52286, 49497, 62606, 11426, 13031, 13032, 13033, 27134, 33405, 43038, 43039, 6143, 8461, 8462, 10177, 28609, 32796, 43012, 1463,
     8494, 8495, 10191, 10192, 10193, 27131, 43019, 43020, 543, 8457, 8458, 10223, 10225, 27128, 43010, 58597, 66233, 31230, 17, 592, 600, 3747, 6065,
@@ -24,7 +24,7 @@ for _, id in ipairs({
     7242, 7245, 7254, 53915, 53914, 53913, 53911, 53910, 17548, 17546, 17545, 17544, 17543, 17549, 28527, 29432, 36481, 17252, 25750, 25747, 25746,
     23991, 30997, 31002, 30999, 30994, 31000, 23506, 12561, 31771, 21956, 29506, 4057, 4077, 39228, 27779, 11657, 10368, 37515, 42137, 26467, 26470,
     27539, 28810, 55019, 64413, 40322, 71586, 60218, 57350, 70845, 65874, 67257, 67256, 67258, 65858, 67260, 67259, 67261, 65686, 65684
-}) do SHIELDS[id] = { 9 } end
+}) do SHIELDS[id] = PLAIN end
 local function Rule(rule, ...) for _, id in ipairs({ ... }) do SHIELDS[id] = rule end end
 Rule({ 0 }, 28527)                                                      -- Fel Blossom
 Rule({ 1 }, 47509, 47511, 47515, 47753, 54704)                          -- Divine Aegis
@@ -42,9 +42,10 @@ Rule({ 9, none = 4 }, 65686)                                            -- Twin 
 Rule({ 9, none = 32 }, 65684)                                           -- Dark Essence: shadow damage isn't credited
 
 local roster, pets = {}, {} -- guid -> {name, class, unit} / guid -> owner guid
+local miss = {} -- guid -> time of a failed owner lookup: the tooltip lookup is slow, so it is retried after 2s, not on every event
 local marks = {} -- Mark of Blood: marked mob guid -> the Death Knight who gets credit for the heals it causes
 local shields = {} -- victim guid -> spell id -> { caster guid, applied time, SHIELDS entry }
-local buckets = { {}, {}, {}, {} } -- [mode][second] = { all, useful }, for me only: feeds the in-combat rolling rate
+local buckets, ubuckets = { {}, {}, {}, {} }, { {}, {}, {}, {} } -- [mode][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
 local stat = { {}, {}, {}, {} }    -- [mode][guid] = { total, active seconds, last active second, useful total }: feeds the after-fight window
 local me, hasFight, bossKilled
 local dirty = true -- the report must be redrawn; out of combat nothing else changes it
@@ -60,7 +61,7 @@ local function AddMember(u, p)
 end
 
 local function Scan()
-    wipe(roster); wipe(pets)
+    wipe(roster); wipe(pets); wipe(miss)
     local n = GetNumRaidMembers()
     if n > 0 then
         for i = 1, n do AddMember("raid" .. i, "raidpet" .. i) end
@@ -78,18 +79,16 @@ local GROUP = bit.bor(COMBATLOG_OBJECT_AFFILIATION_MINE, COMBATLOG_OBJECT_AFFILI
 
 -- guardians/totems of other players aren't in any unit frame: their tooltip says "<Owner>'s Guardian"
 local tip = CreateFrame("GameTooltip", "PocketwatchOwnerTip", nil, "GameTooltipTemplate")
-local TITLES = {}
-for i = 1, 9 do
-    local t = _G["UNITNAME_SUMMON_TITLE" .. i]
-    if t and t ~= "%s" and t:find("%s", 1, true) then TITLES[#TITLES + 1] = t end
-end
 local function TipOwner(g)
     tip:SetOwner(WorldFrame, "ANCHOR_NONE"); tip:ClearLines(); tip:SetHyperlink("unit:" .. g)
     local fs = PocketwatchOwnerTipTextLeft2
     local text = fs and fs:GetText(); if not text then return end
+    -- the owner's name is somewhere in the line, whatever the locale words around it; the longest name wins ("Bob" vs "Bobby")
+    local best, len = nil, 0
     for og, p in pairs(roster) do
-        for _, t in ipairs(TITLES) do if format(t, p.name) == text then return og end end
+        if #p.name > len and text:find(p.name, 1, true) then best, len = og, #p.name end
     end
+    return best
 end
 
 local function Owner(g, flags)
@@ -98,8 +97,10 @@ local function Owner(g, flags)
     if not (g and flags and bit.band(flags, GROUP) > 0) then return end
     -- guardians/totems of ours aren't in any unit frame, but the log flags them as ours
     if bit.band(flags, COMBATLOG_OBJECT_AFFILIATION_MINE) > 0 then return me end
+    local now = GetTime()
+    if (miss[g] or -2) > now - 2 then return end
     local o = TipOwner(g)
-    pets[g] = o -- remembered until the next roster scan; a failed lookup is retried
+    if o then pets[g] = o; miss[g] = nil else miss[g] = now end -- remembered until the next roster scan
     return o
 end
 
@@ -112,15 +113,15 @@ local function Add(m, g, amount, useful)
     local s = stat[m][g]; if not s then s = { 0, 0, 0, 0 }; stat[m][g] = s end
     s[1] = s[1] + amount; s[4] = s[4] + useful
     if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end -- a second counts as active if anything happened in it
-    if g == me then
-        local t = buckets[m][b]; if not t then t = { 0, 0 }; buckets[m][b] = t end
-        t[1] = t[1] + amount; t[2] = t[2] + useful
+    if g == me and m < 4 then -- friendly damage has no live rate
+        local t, u = buckets[m], ubuckets[m]
+        t[b] = (t[b] or 0) + amount; u[b] = (u[b] or 0) + useful
     end
 end
 
 local function Rate(m, useful) -- my rolling rate over the active seconds of the window, like the report: idle seconds don't count
-    local t, sum, n, cutoff, k = buckets[m], 0, 0, floor(GetTime()) - WINDOW, useful and 2 or 1
-    for b, v in pairs(t) do if b > cutoff then sum = sum + v[k]; n = n + 1 else t[b] = nil end end
+    local t, u, sum, n, cutoff = buckets[m], ubuckets[m], 0, 0, floor(GetTime()) - WINDOW
+    for b, v in pairs(t) do if b > cutoff then sum = sum + (useful and u[b] or v); n = n + 1 else t[b] = nil; u[b] = nil end end
     return sum / max(1, n) -- no active second yet: 0 / 1
 end
 
@@ -195,8 +196,9 @@ local function Mine(g, flags) return roster[g] or pets[g] or (flags and bit.band
 
 -- damage that a shield on the victim soaked goes to the caster of the shield that takes it first
 local function Soak(dg, n, school)
-    local best, now, t = nil, GetTime(), shields[dg]
-    for id, s in pairs(t or {}) do
+    local t = shields[dg]; if not t then return end
+    local best, now = nil, GetTime()
+    for id, s in pairs(t) do
         local r = s[3]
         if s.gone and now - s.gone > 0.1 then t[id] = nil -- the removal can be logged just before the hit that broke the shield: it stays valid for 0.1s
         elseif r.none == school then return
@@ -229,7 +231,7 @@ local function Dmg(sg, sf, dg, df, school, amount, overkill, absorbed)
     local o = Owner(sg, sf)
     overkill = overkill and overkill > 0 and overkill or 0
     if not Mine(dg, df) then Add(1, o, amount, amount - overkill); return end
-    if Mine(sg, sf) then Add(4, o, amount); Add(1, o, amount, 0) end -- friendly fire, even on myself: also in its own statistic, counted as damage (not useful) and as damage taken
+    if o then Add(4, o, amount); Add(1, o, amount, 0) end -- friendly fire, even on myself: also in its own statistic, counted as damage (not useful) and as damage taken
     if roster[dg] then Add(3, dg, amount + absorbed, amount + absorbed - overkill) end
     if absorbed > 0 then Soak(dg, absorbed, school or 1) end
 end
@@ -614,7 +616,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
         hasFight = true; bossKilled = nil; acc = TICK
         wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
-        for m = 1, #stat do wipe(buckets[m]); wipe(stat[m]) end
+        for m = 1, #stat do wipe(buckets[m]); wipe(ubuckets[m]); wipe(stat[m]) end
         wipe(hist)
     elseif ev == "ADDON_LOADED" then
         if ts ~= "Pocketwatch" then return end
@@ -622,7 +624,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
         LoadSpec()
         LogLoad("/pw for commands.")
     elseif ev == "PLAYER_ENTERING_WORLD" then
-        wipe(shields); wipe(marks); Scan(); ScanShields(); LoadSpec() -- talents are only reliable now
+        wipe(shields); wipe(marks); Scan(); LoadSpec() -- talents are only reliable now
         -- ElvUI skins buttons that exist when a menu initializes; our size list is long, so make them up front
         if UIDROPDOWNMENU_MAXBUTTONS < 20 then UIDropDownMenu_CreateFrames(2, 20); UIDropDownMenu_InitializeHelper(menu) end
     elseif ev == "ACTIVE_TALENT_GROUP_CHANGED" then LoadSpec()
