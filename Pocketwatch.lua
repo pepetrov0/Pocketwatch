@@ -14,7 +14,7 @@ local buckets = { {}, {}, {} } -- [mode][second] = amount, for me only: feeds th
 local stat = { {}, {}, {} }    -- [mode][guid] = { total, active seconds, last active second }: feeds the after-fight window
 local first = {} -- [mode] = when my first amount of this fight arrived
 local me, hasFight
-local cfg -- settings of the active talent spec of this character: { hide, lock, timeout, [window name] = position }
+local cfg -- settings of the active talent spec of this character: { hide, lock, timeout, everyone, [window name] = position }
 
 ---------------------------------------------------------------- roster
 local function Scan()
@@ -220,7 +220,7 @@ local function RefreshBig()
     local class = roster[me] and roster[me].class
     local list = {}
     for g, p in pairs(roster) do
-        if p.class == class then list[#list + 1] = { g = g, name = p.name, v = Avg(mode, g) } end
+        if cfg.everyone or p.class == class then list[#list + 1] = { g = g, name = p.name, class = p.class, v = Avg(mode, g) } end
     end
     table.sort(list, function(a, b) return a.v > b.v end)
     local top = list[1] and list[1].v or 0
@@ -230,7 +230,7 @@ local function RefreshBig()
             for j = i, #list do if list[j].g == me then rank = j end end
         end
         local e, r = list[rank], rows[i]
-        local c = RAID_CLASS_COLORS[class] or { r = .6, g = .6, b = .6 }
+        local c = RAID_CLASS_COLORS[e.class] or { r = .6, g = .6, b = .6 }
         r:SetStatusBarColor(c.r, c.g, c.b, e.g == me and 1 or .55) -- my row is the solid one
         r:SetValue(top > 0 and e.v / top or 0)
         r.name:SetText(rank .. ". " .. e.name); r.rate:SetText(Fmt(e.v)); r.tot:SetText(Fmt(stat[mode][e.g] and stat[mode][e.g][1] or 0))
@@ -259,10 +259,14 @@ end)
 
 big:SetScript("OnMouseUp", function(_, b)
     if b ~= "RightButton" then return end
-    local list = { { text = "After-fight report", isTitle = true, notCheckable = true } }
+    -- top: what the report shows (one at a time); bottom: settings that apply to the whole report
+    local list = { { text = "Show", isTitle = true, notCheckable = true } }
     for i, name in ipairs(MODES) do
         list[#list + 1] = { text = name, checked = mode == i, func = function() mode = i end }
     end
+    list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
+    list[#list + 1] = { text = "Whole group", isNotRadio = true, checked = cfg.everyone,
+        func = function() cfg.everyone = not cfg.everyone or nil end }
     list[#list + 1] = LockItem("PocketwatchFight")
     local sub = {}
     for _, v in ipairs({ 10, 30, 60, 120, 0 }) do
