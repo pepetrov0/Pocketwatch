@@ -64,7 +64,7 @@ end
 local function Rate(m) -- my rolling rate over the active seconds of the window, like the report: idle seconds don't count
     local t, sum, n, cutoff = buckets[m], 0, 0, floor(GetTime()) - WINDOW
     for b, v in pairs(t) do if b > cutoff then sum = sum + v; n = n + 1 else t[b] = nil end end
-    return sum / max(3, n) -- min 3s so one hit can't spike it
+    return sum / max(1, n) -- no active second yet: 0 / 1
 end
 
 local function Avg(m, g) local s = stat[m][g]; return s and s[2] > 0 and s[1] / s[2] or 0 end
