@@ -61,7 +61,7 @@ Settings live in right-click menus.
 | Window | Menu |
 | --- | --- |
 | Live meter | Which values to show, how long it stays after combat, font |
-| Report | What it shows (damage, healing, damage taken), whole group or your class |
+| Report | What it shows (damage, healing, damage taken), whole group or your class, Close |
 | Report, in setup mode | Boss kills only, how long it stays, bar gap, font |
 
 > [!TIP]

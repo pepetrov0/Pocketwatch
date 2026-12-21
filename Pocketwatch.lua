@@ -408,7 +408,10 @@ big:SetScript("OnMouseUp", function(_, b)
     end
     list[#list + 1] = { text = "Whole group", isNotRadio = true, checked = cfg.everyone,
         func = function() cfg.everyone = not cfg.everyone or nil; dirty = true end }
-    if not setup then Open(list); return end -- the rest is only for setting up, during /pw setup
+    if not setup then -- the rest is only for setting up, during /pw setup, which keeps the windows open
+        list[#list + 1] = { text = "Close", notCheckable = true, func = function() hasFight = nil; big:Hide() end }
+        Open(list); return
+    end
     list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
     list[#list + 1] = { text = "Boss kills only", isNotRadio = true, checked = not cfg.anyFight,
         func = function() cfg.anyFight = not cfg.anyFight or nil end }
@@ -435,7 +438,7 @@ local function LoadSpec()
     local g = GetActiveTalentGroup() or 1
     cfg = PocketwatchDB.spec[g]
     if not cfg then
-        cfg = { hide = {}, timeout = 30 } -- timeout: seconds the report stays after combat; 0 = never hides
+        cfg = { hide = {}, timeout = 0 } -- timeout: seconds the report stays after combat; 0 = never hides
         PocketwatchDB.spec[g] = cfg
     end
     for _, w in ipairs({ live, big }) do
