@@ -24,22 +24,23 @@ local function Dummy() return setup and not UnitAffectingCombat("player") end
 local cfg -- settings of the active talent spec of this character: { hide, timeout, everyone, ..., [window name] = position }
 
 ---------------------------------------------------------------- roster
+local function AddMember(u, p)
+    local g = UnitGUID(u); if not g then return end
+    roster[g] = { name = UnitName(u), class = select(2, UnitClass(u)), unit = u }
+    if p and UnitExists(p) then pets[UnitGUID(p)] = g end
+end
+
 local function Scan()
     wipe(roster); wipe(pets)
     local n = GetNumRaidMembers()
-    local function Add(u, p)
-        local g = UnitGUID(u); if not g then return end
-        roster[g] = { name = UnitName(u), class = select(2, UnitClass(u)), unit = u }
-        if p and UnitExists(p) then pets[UnitGUID(p)] = g end
-    end
     if n > 0 then
-        for i = 1, n do Add("raid" .. i, "raidpet" .. i) end
+        for i = 1, n do AddMember("raid" .. i, "raidpet" .. i) end
     else
-        Add("player", "pet")
-        for i = 1, GetNumPartyMembers() do Add("party" .. i, "partypet" .. i) end
+        AddMember("player", "pet")
+        for i = 1, GetNumPartyMembers() do AddMember("party" .. i, "partypet" .. i) end
     end
     me = UnitGUID("player")
-    if not roster[me] then Add("player", "pet") end
+    if not roster[me] then AddMember("player", "pet") end
 end
 
 local function Owner(g, flags)
@@ -99,10 +100,12 @@ end
 
 -- lead: my threat minus the highest in the group (+ I am on top, - someone, the tank, is ahead)
 -- eta: seconds until the gap closes at the current rates (someone catches me, or I catch the top), nil if it is not closing
+local others = {} -- scratch for Lead, reused so the 5 Hz refresh allocates nothing
 local function Lead()
     if not UnitExists("target") or not UnitCanAttack("player", "target") then return end
     local mine = select(5, UnitDetailedThreatSituation("player", "target")) or 0
-    local top, topG, others = nil, nil, {}
+    local top, topG = nil, nil
+    wipe(others)
     for g, p in pairs(roster) do
         if g ~= me then
             local v = select(5, UnitDetailedThreatSituation(p.unit, "target")) or 0
@@ -224,10 +227,12 @@ end
 
 local function Fmt(v) return v >= 1e6 and format("%.2fm", v / 1e6) or v >= 1e3 and format("%.1fk", v / 1e3) or format("%d", v) end
 
+local SAMPLE_LIVE = { "12.3k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" }
+
 local function RefreshLive()
     local hide = cfg.hide
     if Dummy() then
-        for i, t in ipairs({ "12.3k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" }) do cells[i]:SetText(t) end
+        for i, t in ipairs(SAMPLE_LIVE) do cells[i]:SetText(t) end
         cells[5]:SetTextColor(GREEN_FONT_COLOR.r, GREEN_FONT_COLOR.g, GREEN_FONT_COLOR.b)
         return
     end
@@ -241,27 +246,39 @@ local function RefreshLive()
     cells[6]:SetText(eta and eta < 100 and format("%s%ds", lead >= 0 and "+" or "-", eta) or "--") -- same sign as Lead: + I am on top, - someone is ahead
 end
 
+local SAMPLE = {} -- setup mode rows
+for i, c in ipairs({ "WARRIOR", "MAGE", "ROGUE", "PRIEST", "HUNTER" }) do
+    SAMPLE[i] = { name = "Player" .. i, class = c, v = 12000 - i * 1800, t = (12000 - i * 1800) * 40 }
+end
+local list, pool = {}, {} -- sorted rows / their reusable entry tables, so the 5 Hz refresh allocates nothing
+local function ByValue(a, b) return a.v > b.v end
+
 local function RefreshBig()
     title:SetText(MODES[mode]); capRate:SetText("Avg " .. RATE[mode])
     for _, r in ipairs(rows) do r:Hide() end
-    local class = roster[me] and roster[me].class
-    local list = {}
-    for g, p in pairs(roster) do
-        if cfg.everyone or p.class == class then list[#list + 1] = { g = g, name = p.name, class = p.class, v = Avg(mode, g) } end
-    end
+    local n = 0
     if Dummy() then
-        list = {}
-        for i, c in ipairs({ "WARRIOR", "MAGE", "ROGUE", "PRIEST", "HUNTER" }) do
-            list[i] = { name = "Player" .. i, class = c, v = 12000 - i * 1800, t = (12000 - i * 1800) * 40 }
+        SAMPLE[1].g = me -- the solid "me" row
+        for i, e in ipairs(SAMPLE) do list[i] = e end
+        n = #SAMPLE
+    else
+        local class = roster[me] and roster[me].class
+        for g, p in pairs(roster) do
+            if cfg.everyone or p.class == class then
+                n = n + 1
+                local e = pool[n]; if not e then e = {}; pool[n] = e end
+                e.g, e.name, e.class, e.v = g, p.name, p.class, Avg(mode, g)
+                list[n] = e
+            end
         end
-        list[1].g = me -- the solid "me" row
     end
-    table.sort(list, function(a, b) return a.v > b.v end)
+    for i = #list, n + 1, -1 do list[i] = nil end
+    table.sort(list, ByValue)
     local top = list[1] and list[1].v or 0
-    for i = 1, min(#list, MAX_ROWS) do
+    for i = 1, min(n, MAX_ROWS) do
         local rank = i
         if i == MAX_ROWS then -- always show me: if I'm below the top rows, I take the last one
-            for j = i, #list do if list[j].g == me then rank = j end end
+            for j = i, n do if list[j].g == me then rank = j end end
         end
         local e, r = list[rank], rows[i]
         local c = RAID_CLASS_COLORS[e.class] or { r = .6, g = .6, b = .6 }
@@ -345,6 +362,13 @@ local function FontMenu(w, k, text) -- three entries, each a one-level submenu (
         { text = text .. " outline", hasArrow = true, notCheckable = true, menuList = outline }
 end
 
+local function AddFontMenus(list, w)
+    for _, k in ipairs({ "num", "lbl" }) do
+        local a, b, c = FontMenu(w, k, k == "num" and "Number" or "Label")
+        list[#list + 1] = a; list[#list + 1] = b; list[#list + 1] = c
+    end
+end
+
 ---------------------------------------------------------------- right-click menus (stock dropdown)
 local menu = CreateFrame("Frame", "PocketwatchMenu", UIParent, "UIDropDownMenuTemplate")
 local function Open(list) EasyMenu(list, menu, "cursor", 0, 0, "MENU") end
@@ -362,7 +386,7 @@ live:SetScript("OnMouseUp", function(_, b)
             func = function() cfg.linger = v > 0 and v or nil; CloseDropDownMenus() end }
     end
     list[#list + 1] = { text = "Stay after combat", hasArrow = true, notCheckable = true, menuList = sub }
-    for _, k in ipairs({ "num", "lbl" }) do for _, e in ipairs({ FontMenu("live", k, k == "num" and "Number" or "Label") }) do list[#list + 1] = e end end
+    AddFontMenus(list, "live")
     Open(list)
 end)
 
@@ -391,7 +415,7 @@ big:SetScript("OnMouseUp", function(_, b)
             func = function() cfg.gap = v > 0 and v or nil; LayoutBig(); CloseDropDownMenus() end }
     end
     list[#list + 1] = { text = "Bar gap", hasArrow = true, notCheckable = true, menuList = gaps }
-    for _, k in ipairs({ "num", "lbl" }) do for _, e in ipairs({ FontMenu("rep", k, k == "num" and "Number" or "Label") }) do list[#list + 1] = e end end
+    AddFontMenus(list, "rep")
     Open(list)
 end)
 
