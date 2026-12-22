@@ -40,7 +40,8 @@ local miss = {} -- guid -> time of a failed owner lookup: the tooltip lookup is 
 local marks = {} -- Mark of Blood: marked mob guid -> the Death Knight who gets credit for the heals it causes
 local shields = {} -- victim guid -> spell id -> { caster guid, applied time, SHIELDS entry }
 local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
-local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, active seconds, last active second, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
+local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, seconds hit, last second hit, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
+local busy, mybusy = {}, {} -- activity (damage or healing done): guid -> { seconds, last second } / second -> true for me
 local me, closed -- closed: hidden from the right-click menu until the next fight
 local frozen -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
 local setup = false -- /pw setup: the meter stays open for moving, showing sample data out of combat
@@ -104,7 +105,13 @@ local function Add(m, g, amount, useful)
     local b = floor(GetTime())
     local s = stat[m][g]; if not s then s = { 0, 0, 0, 0 }; stat[m][g] = s end
     s[1] = s[1] + amount; s[4] = s[4] + useful
-    if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end -- a second counts as active if anything happened in it
+    if m == 3 then -- damage taken is timed by the seconds I was hit; it is not something I did
+        if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end
+    elseif m ~= THREAT then -- one activity time for damage and healing, so an occasional heal isn't divided by only its own seconds
+        local a = busy[g]; if not a then a = { 0 }; busy[g] = a end
+        if a[2] ~= b then a[2] = b; a[1] = a[1] + 1 end
+        if g == me then mybusy[b] = true end
+    end
     local t = g == me and buckets[m] -- only damage, healing and taken have a rolling rate here
     if t then
         local u = ubuckets[m]
@@ -112,16 +119,18 @@ local function Add(m, g, amount, useful)
     end
 end
 
-local function Rate(m, useful) -- my rolling rate over the active seconds of the window, like the report: idle seconds don't count
+local function Rate(m, useful) -- my rolling rate over the active seconds of the window: idle seconds don't count
     local t, u, sum, n, cutoff = buckets[m], ubuckets[m], 0, 0, floor(GetTime()) - WINDOW
-    for b, v in pairs(t) do if b > cutoff then sum = sum + (useful and u[b] or v); n = n + 1 else t[b] = nil; u[b] = nil end end
+    for b, v in pairs(t) do if b > cutoff then sum = sum + (useful and u[b] or v); if m == 3 then n = n + 1 end else t[b] = nil; u[b] = nil end end
+    if m ~= 3 then for b in pairs(mybusy) do if b > cutoff then n = n + 1 else mybusy[b] = nil end end end
     return sum / max(1, n) -- no active second yet: 0 / 1
 end
 
 local function Avg(m, g, useful) -- average over active seconds, and the total it comes from
     local s = stat[m][g]; if not s then return 0, 0 end
     local total = s[useful and 4 or 1]
-    return s[2] > 0 and total / s[2] or 0, total
+    local n = m == 3 and s[2] or busy[g] and busy[g][1] or 0 -- threat without any damage or healing has no time: 0
+    return n > 0 and total / n or 0, total
 end
 
 -- Threat has no log event: once a second, everyone's threat on my target is stored for WINDOW seconds
@@ -663,6 +672,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
         wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
         for m = 1, #stat do wipe(stat[m]) end
         for m = 1, #buckets do wipe(buckets[m]); wipe(ubuckets[m]) end
+        wipe(busy); wipe(mybusy)
         wipe(hist); wipe(last)
     elseif ev == "ADDON_LOADED" then
         if ts ~= "Pocketwatch" then return end
