@@ -5,16 +5,16 @@
 
 [Features](#features) • [Installation](#installation) • [Usage](#usage) • [How it works](#how-it-works) • [FAQ](#faq)
 
-A tiny personal meter: your rolling numbers in combat, a ranked report after it.
+A tiny personal meter: your rolling numbers in combat, your averages after it.
 
-**Pocketwatch** is a small World of Warcraft (WotLK 3.3.5) addon that shows your own **DPS, HPS, DTPS, TPS** and **threat lead** in a compact window while you fight, then ranks the group by total and average rate once the fight is over.
+**Pocketwatch** is a small World of Warcraft (WotLK 3.3.5) addon that shows your own **DPS, HPS, DTPS, TPS** and **threat lead** in a compact window while you fight. Once the fight is over the same numbers turn into averages, and hovering one ranks your class or group.
 
 ## Features
 
 - **Live meter** – a 30-second rolling DPS, HPS, DTPS and TPS, plus your threat lead and how far you are from pulling aggro; each value can be hidden
-- **Ranked report** – after a fight, top five by damage, healing or damage taken, with totals and average rates
-- **Class or whole group** – compare against your own class by default, or the whole group
-- **Boss-only report** – show the report only after boss kills, or after any fight
+- **Averages after combat** – the same window switches to your averages for the whole fight, captioned DMG, HEAL, TKN and THRT
+- **Ranking on hover** – point at DPS, HPS, DTPS or TPS for the top ten by average, with totals; you are always listed. The damage tooltip also ranks friendly damage, when there was any. Hold **Shift** for the whole group, or **Ctrl** anywhere on the meter for the top three of everything (threat only during combat)
+- **Class or whole group** – compare against your own class, or hold Shift for the whole group
 - **Absorbs count as healing** – shields such as Power Word: Shield and Ice Barrier are credited to the caster
 - **Per-spec settings** – each character remembers its settings per talent spec
 - **ElvUI skin** – picks up the ElvUI look automatically when it is loaded
@@ -42,13 +42,13 @@ WoW/
 
 ## Usage
 
-The windows appear on their own: the live meter during combat, the report after it.
+The meter is always shown by default: live numbers in combat, the last fight's averages after it. Hover a number for the ranking, in or out of combat.
 
 ### Commands
 
 | Command | Description |
 | --- | --- |
-| `/pw setup` | Open both windows with sample data so you can move them and change every setting; run again to leave |
+| `/pw setup` | Show the meter with sample data so you can move it and change settings; run again to leave |
 | `/pw status` | Show the current settings |
 | `/pw` | Same as `/pw status`, plus the command list |
 
@@ -56,28 +56,22 @@ The windows appear on their own: the live meter during combat, the report after 
 
 ### Settings
 
-Settings live in right-click menus.
-
-| Window | Menu |
-| --- | --- |
-| Live meter | Which values to show, how long it stays after combat, font |
-| Report | What it shows (damage, healing, damage taken), whole group or your class, Close |
-| Report, in setup mode | Boss kills only, how long it stays, bar gap, font |
+Right-click the meter to choose which values to show, hide overkill/overheal, or close it. During `/pw setup` the same menu also sets when the meter shows (**Never**, **In combat** or **Always**) and the fonts. Right-click does nothing in combat.
 
 > [!TIP]
-> Run `/pw setup` first: drag the windows where you want them, then right-click them to adjust everything.
+> Run `/pw setup` first: drag the meter where you want it, then right-click it to adjust everything.
 
 ## How it works
 
-Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the report divides each player's total by the seconds they were active, so someone who joined late is not penalized. Threat has no log event, so it is sampled once a second on your target, and only while a threat value is visible.
+Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active, so someone who joined late is not penalized. Threat has no log event, so it is sampled once a second on your target, and only while a threat value is visible; average TPS comes from the gains between those samples.
 
 ## FAQ
 
-**The report doesn't appear after a fight.**
-By default it shows after boss kills only. Run `/pw setup`, right-click the report and untick **Boss kills only**.
+**Where are the font settings?**
+Run `/pw setup`, then right-click the meter.
 
 **Can I see other classes?**
-Yes. Right-click the report and tick **Whole group**.
+Yes. Hold **Shift** while hovering a number.
 
 **Are settings shared between characters?**
 No. They are saved per character and per talent spec.
