@@ -659,6 +659,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
         lastCombat = GetTime(); acc = TICK -- switch to the averages now
     elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
         closed = nil; frozen = false; acc = TICK
+        if setup then setup = false; CloseDropDownMenus(); Log("setup mode: off, combat started.") end
         wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
         for m = 1, #stat do wipe(stat[m]) end
         for m = 1, #buckets do wipe(buckets[m]); wipe(ubuckets[m]) end

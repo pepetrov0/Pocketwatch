@@ -48,7 +48,7 @@ The meter is always shown by default: live numbers in combat, the last fight's a
 
 | Command | Description |
 | --- | --- |
-| `/pw setup` | Show the meter with sample data so you can move it and change settings; run again to leave |
+| `/pw setup` | Show the meter with sample data so you can move it and change settings; run again to leave. Combat ends it too |
 | `/pw status` | Show the current settings |
 | `/pw` | Same as `/pw status`, plus the command list |
 
