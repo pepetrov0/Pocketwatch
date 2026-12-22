@@ -56,7 +56,7 @@ The meter is always shown by default: live numbers in combat, the last fight's a
 
 ### Settings
 
-Right-click the meter to choose which values to show, hide overkill/overheal, or close it. During `/pw setup` the same menu also sets when the meter shows (**Never**, **In combat** or **Always**) and the fonts. Right-click does nothing in combat.
+Right-click the meter to choose which values to show, hide overkill/overheal, or close it. During `/pw setup` the same menu also sets when the meter shows (**Never**, **In combat** or **Always**) and the fonts. At the bottom, **Export** shows the current spec's settings as a text string and **Import** replaces them with a pasted one, to copy a setup between specs or characters. Right-click does nothing in combat.
 
 > [!TIP]
 > Run `/pw setup` first: drag the meter where you want it, then right-click it to adjust everything.

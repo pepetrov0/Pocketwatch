@@ -492,6 +492,8 @@ live:SetScript("OnMouseUp", function(_, b)
     end
     list[#list + 1] = { text = "Show", hasArrow = true, notCheckable = true, menuList = sub }
     AddFontMenus(list)
+    list[#list + 1] = { text = "Export", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_EXPORT") end }
+    list[#list + 1] = { text = "Import", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_IMPORT") end }
     Open(list)
 end)
 
@@ -509,6 +511,100 @@ local function LoadSpec()
     live:ClearAllPoints(); live:SetPoint(p[1], UIParent, p[1], p[2], p[3])
     ApplyFonts()
 end
+
+---------------------------------------------------------------- export / import: the active spec's settings as base64 text
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function Encode(s)
+    local out = {}
+    for i = 1, #s, 3 do
+        local a, b, c = s:byte(i, i + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        for j = 1, 4 do
+            local v = floor(n / 64 ^ (4 - j)) % 64 + 1
+            out[#out + 1] = j > (c and 4 or b and 3 or 2) and "=" or B64:sub(v, v)
+        end
+    end
+    return table.concat(out)
+end
+
+local function Decode(s)
+    local out, n, bits = {}, 0, 0
+    for ch in s:gsub("=+$", ""):gmatch(".") do
+        local v = B64:find(ch, 1, true); if not v then return end
+        n, bits = n * 64 + v - 1, bits + 6
+        if bits >= 8 then
+            bits = bits - 8
+            out[#out + 1] = string.char(floor(n / 2 ^ bits))
+            n = n % 2 ^ bits
+        end
+    end
+    return table.concat(out)
+end
+
+local SHOW = { [""] = true, never = true, combat = true }
+local OUTLINE = { [""] = true, OUTLINE = true, THICKOUTLINE = true }
+local POINT = { TOPLEFT = true, TOP = true, TOPRIGHT = true, LEFT = true, CENTER = true, RIGHT = true, BOTTOMLEFT = true, BOTTOM = true, BOTTOMRIGHT = true }
+
+local function Export()
+    local hide = ""
+    for i = 1, 6 do hide = hide .. (cfg.hide[i] and "1" or "0") end
+    local p = cfg[live:GetName()] or DEFAULT[live:GetName()]
+    local t = { "PW1", hide, cfg.show or "", cfg.useful and "1" or "0", p[1], format("%.1f", p[2]), format("%.1f", p[3]) }
+    for _, k in ipairs({ "num", "lbl" }) do
+        local o = FontOpt(k)
+        t[#t + 1] = o.combat and "1" or "0"; t[#t + 1] = o.size or ""; t[#t + 1] = o.outline or ""
+    end
+    return Encode(table.concat(t, ";"))
+end
+
+local function Parse(text) -- a settings table, or nil if anything is off: pasted text is never run or half applied
+    local s = Decode((text:gsub("%s", ""))); if not s then return end
+    local t = { strsplit(";", s) }
+    local x, y = tonumber(t[6]), tonumber(t[7])
+    if #t ~= 13 or t[1] ~= "PW1" or not t[2]:match("^[01][01][01][01][01][01]$") or not SHOW[t[3]] or not POINT[t[5]]
+        or not (x and y and abs(x) < 1e5 and abs(y) < 1e5) then return end
+    local c = { hide = {}, show = t[3] ~= "" and t[3] or nil, useful = t[4] == "1" or nil, font = { live = {} } }
+    for i = 1, 6 do c.hide[i] = t[2]:sub(i, i) == "1" or nil end
+    c[live:GetName()] = { t[5], x, y }
+    for i, k in ipairs({ "num", "lbl" }) do
+        local j = 5 + 3 * i -- 8, 11
+        local size = tonumber(t[j + 1])
+        if t[j + 1] ~= "" and not (size and size >= 8 and size <= 32) or not OUTLINE[t[j + 2]] then return end
+        c.font.live[k] = { combat = t[j] == "1" or nil, size = size, outline = t[j + 2] ~= "" and t[j + 2] or nil }
+    end
+    return c
+end
+
+local function Import(text)
+    local c = Parse(text)
+    if not c then Log("import failed: not a Pocketwatch settings string. Nothing changed."); return end
+    PocketwatchDB.spec[GetActiveTalentGroup() or 1] = c
+    closed = nil
+    LoadSpec()
+    Log("settings imported.")
+end
+
+local function Box(self) return _G[self:GetName() .. "WideEditBox"] end
+local function Popup(name, text, button, onShow, onAccept)
+    StaticPopupDialogs[name] = {
+        text = text, button1 = button, button2 = onAccept and CANCEL or nil,
+        hasEditBox = 1, hasWideEditBox = 1, timeout = 0, whileDead = 1, hideOnEscape = 1,
+        OnShow = function(self)
+            local e = Box(self)
+            e:SetMaxLetters(0); e:SetText(onShow()); e:HighlightText(); e:SetFocus()
+        end,
+        OnAccept = onAccept and function(self) onAccept(Box(self):GetText()) end,
+        EditBoxOnEnterPressed = function(self)
+            local d = self:GetParent()
+            if onAccept then onAccept(self:GetText()) end
+            d:Hide()
+        end,
+        EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
+    }
+end
+Popup("POCKETWATCH_EXPORT", "Pocketwatch settings: Ctrl+C to copy", OKAY, Export)
+Popup("POCKETWATCH_IMPORT", "Paste Pocketwatch settings: they replace this spec's", ACCEPT, function() return "" end, Import)
 
 ---------------------------------------------------------------- driver (always shown, so it keeps sampling while the meter is hidden)
 local TICK = 0.5 -- seconds between refreshes
