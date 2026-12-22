@@ -34,16 +34,16 @@ Rule({ 9, only = 32 }, 6229, 11739, 11740, 28610, 47890, 47891)         -- Shado
 Rule({ 9, none = 4 }, 65686)                                            -- Twin Val'kyr Light Essence: fire damage isn't credited
 Rule({ 9, none = 32 }, 65684)                                           -- Dark Essence: shadow damage isn't credited
 
+local THREAT, FRIENDLY = 4, 5 -- stat slots after damage, healing and damage taken (RATE and cfg.hide index 5 is Lead instead)
 local roster, pets = {}, {} -- guid -> {name, class, unit} / guid -> owner guid
 local miss = {} -- guid -> time of a failed owner lookup: the tooltip lookup is slow, so it is retried after 2s, not on every event
 local marks = {} -- Mark of Blood: marked mob guid -> the Death Knight who gets credit for the heals it causes
 local shields = {} -- victim guid -> spell id -> { caster guid, applied time, SHIELDS entry }
-local buckets, ubuckets = { {}, {}, {}, {} }, { {}, {}, {}, {} } -- [slot][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
-local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, active seconds, last active second, useful total }: feeds the averages; slot 4 is threat gained, 5 friendly damage
+local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
+local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, active seconds, last active second, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
 local me, closed -- closed: hidden from the right-click menu until the next fight
 local frozen -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
 local setup = false -- /pw setup: the meter stays open for moving, showing sample data out of combat
-local function Dummy() return setup and not UnitAffectingCombat("player") end
 local cfg -- settings of the active talent spec of this character: { hide, show, useful, ..., [frame name] = position }
 
 ---------------------------------------------------------------- roster
@@ -99,14 +99,15 @@ end
 ---------------------------------------------------------------- data
 -- amount counts everything (overkill, overheal); useful (default: amount) leaves those out
 local function Add(m, g, amount, useful)
-    if frozen or not g or amount <= 0 then return end
+    if not g or amount <= 0 then return end
     useful = useful or amount
     local b = floor(GetTime())
     local s = stat[m][g]; if not s then s = { 0, 0, 0, 0 }; stat[m][g] = s end
     s[1] = s[1] + amount; s[4] = s[4] + useful
     if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end -- a second counts as active if anything happened in it
-    if g == me and m < 4 then -- only damage, healing and taken have a rolling rate here
-        local t, u = buckets[m], ubuckets[m]
+    local t = g == me and buckets[m] -- only damage, healing and taken have a rolling rate here
+    if t then
+        local u = ubuckets[m]
         t[b] = (t[b] or 0) + amount; u[b] = (u[b] or 0) + useful
     end
 end
@@ -117,7 +118,11 @@ local function Rate(m, useful) -- my rolling rate over the active seconds of the
     return sum / max(1, n) -- no active second yet: 0 / 1
 end
 
-local function Avg(m, g, useful) local s = stat[m][g]; return s and s[2] > 0 and s[useful and 4 or 1] / s[2] or 0 end
+local function Avg(m, g, useful) -- average over active seconds, and the total it comes from
+    local s = stat[m][g]; if not s then return 0, 0 end
+    local total = s[useful and 4 or 1]
+    return s[2] > 0 and total / s[2] or 0, total
+end
 
 -- Threat has no log event: once a second, everyone's threat on my target is stored for WINDOW seconds
 local hist, last, tguid, tacc = {}, {}, nil, 0 -- hist[guid][second] = threat; last[guid] = previous sample, for the average
@@ -131,7 +136,7 @@ local function SampleThreat(dt)
     for guid, p in pairs(roster) do
         local h = hist[guid]; if not h then h = {}; hist[guid] = h end
         local v = select(5, UnitDetailedThreatSituation(p.unit, "target"))
-        if v and last[guid] then Add(4, guid, v - last[guid]) end -- only gains count; a missing reading is skipped, not read as 0
+        if v and last[guid] then Add(THREAT, guid, v - last[guid]) end -- only gains count; a missing reading is skipped, not read as 0
         last[guid] = v
         h[b] = v or 0
         for k in pairs(h) do if k <= b - WINDOW then h[k] = nil end end
@@ -213,11 +218,12 @@ end
 
 -- arg layout: swing amount/overkill/absorbed = a1/a2/a6, spell damage = a4/a5/a9 (school a3), environmental = a2/a3/a7 (school a4), heal amount/overheal = a4/a5
 local function Dmg(sg, sf, dg, df, school, amount, overkill, absorbed)
+    if frozen then return end
     amount, absorbed = amount or 0, absorbed or 0
     local o = Owner(sg, sf)
     overkill = overkill and overkill > 0 and overkill or 0
     if not Mine(dg, df) then Add(1, o, amount, amount - overkill); return end
-    if o then Add(5, o, amount); Add(1, o, amount, 0) end -- friendly fire, even on myself: also in its own statistic, counted as damage (not useful) and as damage taken
+    if o then Add(FRIENDLY, o, amount); Add(1, o, amount, 0) end -- friendly fire, even on myself: also in its own statistic, counted as damage (not useful) and as damage taken
     if roster[dg] then Add(3, dg, amount + absorbed, amount + absorbed - overkill) end
     if absorbed > 0 then Soak(dg, absorbed, school or 1) end
 end
@@ -226,7 +232,10 @@ end
 local function OnSwing(sg, _, sf, dg, _, df, a1, a2, _, _, _, a6) Dmg(sg, sf, dg, df, 1, a1, a2, a6) end
 local function OnSpellDamage(sg, _, sf, dg, _, df, _, _, a3, a4, a5, _, _, _, a9) Dmg(sg, sf, dg, df, a3, a4, a5, a9) end
 local function OnEnvironment(sg, _, sf, dg, _, df, _, a2, a3, a4, _, _, a7) Dmg(sg, sf, dg, df, a4, a2, a3, a7) end
-local function OnHeal(sg, _, sf, _, _, _, a1, _, _, a4, a5) Add(2, Owner(sg, sf) or a1 == 50424 and marks[sg] or nil, a4, a4 - (a5 or 0)) end -- 50424: Mark of Blood heals the mob's target
+local function OnHeal(sg, _, sf, _, _, _, a1, _, _, a4, a5)
+    if frozen then return end
+    Add(2, Owner(sg, sf) or a1 == 50424 and marks[sg] or nil, a4, a4 - (a5 or 0)) -- 50424: Mark of Blood heals the mob's target
+end
 local function OnAura(sg, _, sf, dg, _, df, a1)
     if a1 == 49005 then marks[dg] = Owner(sg, sf); return end -- Mark of Blood
     local r = SHIELDS[a1]; if not (r and Mine(dg, df)) then return end
@@ -285,18 +294,18 @@ local Scale -- ("num"/"lbl") -> how much bigger than the default the chosen font
 local order, cellW = {}, CELL -- visible columns left to right and their width, to find the hovered one
 local function LayoutLive() -- only the numbers I chose to show, packed left, window shrinks to fit
     local n = 0
-    local CELL = CELL * max(Scale("num"), Scale("lbl")) -- columns grow with the text
-    cellW = CELL; wipe(order)
+    cellW = CELL * max(Scale("num"), Scale("lbl")) -- columns grow with the text
+    wipe(order)
     for i = 1, 6 do
         if cfg.hide[i] then cells[i]:Hide(); caps[i]:Hide()
         else
             n = n + 1; order[n] = i
-            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (n - .5) * CELL, -PAD)
-            caps[i]:ClearAllPoints(); caps[i]:SetPoint("BOTTOM", live, "BOTTOMLEFT", PAD + (n - .5) * CELL, PAD) -- pinned to the bottom: same margin as the top
+            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (n - .5) * cellW, -PAD)
+            caps[i]:ClearAllPoints(); caps[i]:SetPoint("BOTTOM", live, "BOTTOMLEFT", PAD + (n - .5) * cellW, PAD) -- pinned to the bottom: same margin as the top
             cells[i]:Show(); caps[i]:Show()
         end
     end
-    live:SetWidth(max(n, 1) * CELL + 2 * PAD)
+    live:SetWidth(max(n, 1) * cellW + 2 * PAD)
     -- rows are pinned top and bottom, so any error in this estimate only widens the gap between them
     live:SetHeight(2 * PAD + 1.05 * (select(2, cells[1]:GetFont()) + select(2, caps[1]:GetFont())))
 end
@@ -313,15 +322,16 @@ local AVG = { "DMG", "HEAL", "TKN", "THRT" } -- captions while the numbers are t
 
 local function RefreshLive(combat)
     local hide = cfg.hide
-    local names = (combat or Dummy()) and RATE or AVG
+    local dummy = setup and not combat
+    local names = (combat or dummy) and RATE or AVG
     for i = 1, 4 do Put(caps[i], names[i]) end
-    if Dummy() then
+    if dummy then
         for i, t in ipairs(SAMPLE_LIVE) do Put(cells[i], t) end
         Color(5, GREEN_FONT_COLOR)
         return
     end
     if not combat then -- the fight's averages
-        for i = 1, 4 do if not hide[i] then Put(cells[i], Fmt(Avg(i, me, i < 4 and cfg.useful))) end end
+        for i = 1, 4 do if not hide[i] then Put(cells[i], Fmt(Avg(i, me, cfg.useful))) end end
         Color(5, HIGHLIGHT_FONT_COLOR); Put(cells[5], "--"); Put(cells[6], "--")
         return
     end
@@ -343,18 +353,18 @@ local TITLE = { "Damage", "Healing", "Damage Taken", "Threat", "Friendly Damage"
 
 local function Section(m, size) -- adds the ranking of one stat slot, size rows long, to the tooltip
     local everyone = IsShiftKeyDown()
-    local useful = m < 4 and cfg.useful
+    local useful = m < THREAT and cfg.useful
     local class, n = roster[me] and roster[me].class, 0
     for g, p in pairs(roster) do
-        local v = Avg(m, g, useful)
-        if (everyone or p.class == class) and (m ~= 5 or v > 0) then -- friendly damage: only those who did any
+        local v, total = Avg(m, g, useful)
+        if (everyone or p.class == class) and (m ~= FRIENDLY or v > 0) then -- friendly damage: only those who did any
             n = n + 1
             local e = pool[n]; if not e then e = {}; pool[n] = e end
-            e.g, e.name, e.class, e.v = g, p.name, p.class, v
+            e.g, e.name, e.class, e.v, e.total = g, p.name, p.class, v, total
             list[n] = e
         end
     end
-    if m == 5 and n == 0 then return end
+    if m == FRIENDLY and n == 0 then return end
     for i = #list, n + 1, -1 do list[i] = nil end
     table.sort(list, ByValue)
     if GameTooltip:NumLines() > 0 then GameTooltip:AddLine(" ") end
@@ -366,21 +376,20 @@ local function Section(m, size) -- adds the ranking of one stat slot, size rows 
         end
         local e = list[rank]
         local c = RAID_CLASS_COLORS[e.class] or NORMAL_FONT_COLOR
-        local s = stat[m][e.g]
-        GameTooltip:AddDoubleLine(rank .. ". " .. e.name .. (e.g == me and "*" or ""), Fmt(e.v) .. "  (" .. Fmt(s and s[useful and 4 or 1] or 0) .. ")", c.r, c.g, c.b, c.r, c.g, c.b)
+        GameTooltip:AddDoubleLine(rank .. ". " .. e.name .. (e.g == me and "*" or ""), Fmt(e.v) .. "  (" .. Fmt(e.total) .. ")", c.r, c.g, c.b, c.r, c.g, c.b)
     end
 end
 
-local ALL = { 1, 5, 2, 3, 4 } -- stat slots in the order of the Ctrl overview
+local ALL = { 1, FRIENDLY, 2, 3, THREAT } -- stat slots in the order of the Ctrl overview
 
 local function ShowTip(m) -- m: stat slot, or 0 for the top three of everything
     GameTooltip:SetOwner(live, "ANCHOR_TOP")
     if m == 0 then
         local combat = UnitAffectingCombat("player")
-        for _, slot in ipairs(ALL) do if slot ~= 4 or combat then Section(slot, 3) end end -- threat means nothing after the fight
+        for _, slot in ipairs(ALL) do if slot ~= THREAT or combat then Section(slot, 3) end end -- threat means nothing after the fight
     else
         Section(m, MAX_ROWS)
-        if m == 1 then Section(5, MAX_ROWS) end
+        if m == 1 then Section(FRIENDLY, MAX_ROWS) end
     end
     GameTooltip:AddLine(" ")
     GameTooltip:AddLine("Shift: whole group    Ctrl: top 3 of everything", GRAY_FONT_COLOR.r, GRAY_FONT_COLOR.g, GRAY_FONT_COLOR.b)
@@ -508,7 +517,7 @@ local acc, lastCombat = 0, -999
 local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
 
 local function Status()
-    local shown = cfg.show == "never" and "never" or cfg.show == "combat" and "in combat" or "always"
+    local shown = cfg.show == "combat" and "in combat" or cfg.show or "always"
     Log(string.format("the meter shows %s. Setup mode: %s.", shown, OnOff(setup)))
 end
 
@@ -547,7 +556,10 @@ for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROS
 f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9)
     if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
         local h = CLEU[e]; if h then h(sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9) end
-    elseif ev == "PLAYER_REGEN_ENABLED" then
+        return
+    end
+    hovered = nil -- roster, spec or combat changed: rebuild an open tooltip
+    if ev == "PLAYER_REGEN_ENABLED" then
         lastCombat = GetTime(); acc = TICK -- switch to the averages now
     elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
         closed = nil; frozen = false; acc = TICK
@@ -576,8 +588,8 @@ f:SetScript("OnUpdate", function(_, dt)
         lastCombat = now
         if not (hide[4] and hide[5] and hide[6]) then SampleThreat(elapsed) end -- threat is only sampled while a threat number is shown
     end
+    if not frozen then hovered = nil end -- rebuild an open tooltip while its numbers move; before the line below, for one last rebuild
     frozen = not combat and now - lastCombat >= 2 -- 2s: late log events after combat ends
     local show = cfg.show
     if setup or show ~= "never" and (combat or not show and not closed) then live:Show(); RefreshLive(combat) else live:Hide() end
-    hovered = nil -- an open tooltip is rebuilt with the new numbers
 end)
