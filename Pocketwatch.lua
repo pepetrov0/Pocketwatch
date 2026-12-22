@@ -115,7 +115,7 @@ local function Add(m, g, amount, useful)
 end
 
 -- activity comes from what a player does, not from what lands: DoT and HoT ticks, pets and procs don't count
--- a channel logs only its start, so the driver also polls for one (see OnUpdate)
+-- the log has nothing during a long cast or channel, so the driver also polls for one (see OnUpdate)
 local ACTIONS = { SPELL_CAST_START = true, SPELL_CAST_SUCCESS = true, SWING_DAMAGE = true, SWING_MISSED = true, RANGE_DAMAGE = true, RANGE_MISSED = true }
 local function Act(g)
     local b = floor(GetTime())
@@ -703,7 +703,7 @@ f:SetScript("OnUpdate", function(_, dt)
     local combat = UnitAffectingCombat("player")
     if combat then
         lastCombat = now
-        for g, p in pairs(roster) do if UnitChannelInfo(p.unit) then Act(g) end end -- Blizzard, Tranquility: active for the whole channel
+        for g, p in pairs(roster) do if UnitCastingInfo(p.unit) or UnitChannelInfo(p.unit) then Act(g) end end -- long casts and channels: active throughout
         if not (hide[4] and hide[5] and hide[6]) then SampleThreat(elapsed) end -- threat is only sampled while a threat number is shown
     end
     if not frozen then hovered = nil end -- rebuild an open tooltip while its numbers move; before the line below, for one last rebuild
