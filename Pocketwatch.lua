@@ -4,6 +4,7 @@ local function Log(msg) DEFAULT_CHAT_FRAME:AddMessage(TAG .. " " .. msg) end
 local function LogLoad(hint) Log("v" .. ADDON_VERSION .. " loaded." .. (hint and (" " .. hint) or "")) end
 
 local WINDOW, MAX_ROWS = 30, 10 -- seconds of rolling average in combat; rows in the hover tooltip
+local GAP = 3 -- seconds: a longer pause between two casts or attacks is idle time
 local RATE = { "DPS", "HPS", "DTPS", "TPS", "Lead", "ETA" } -- the first four are stat slots with a tooltip; the last two only mean something in combat
 
 -- absorb shields by spell id (Skada's list: potions, trinkets, items, boss shields, talents), the damage they soak is credited to their caster as healing
@@ -41,7 +42,7 @@ local marks = {} -- Mark of Blood: marked mob guid -> the Death Knight who gets 
 local shields = {} -- victim guid -> spell id -> { caster guid, applied time, SHIELDS entry }
 local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
 local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, seconds hit, last second hit, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
-local busy, mybusy = {}, {} -- activity (damage or healing done): guid -> { seconds, last second } / second -> true for me
+local busy, mybusy = {}, {} -- activity (casting and attacking): guid -> { seconds, last second } / second -> true for me
 local me, closed -- closed: hidden from the right-click menu until the next fight
 local frozen -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
 local setup = false -- /pw setup: the meter stays open for moving, showing sample data out of combat
@@ -105,18 +106,26 @@ local function Add(m, g, amount, useful)
     local b = floor(GetTime())
     local s = stat[m][g]; if not s then s = { 0, 0, 0, 0 }; stat[m][g] = s end
     s[1] = s[1] + amount; s[4] = s[4] + useful
-    if m == 3 then -- damage taken is timed by the seconds I was hit; it is not something I did
-        if s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end
-    elseif m ~= THREAT then -- one activity time for damage and healing, so an occasional heal isn't divided by only its own seconds
-        local a = busy[g]; if not a then a = { 0 }; busy[g] = a end
-        if a[2] ~= b then a[2] = b; a[1] = a[1] + 1 end
-        if g == me then mybusy[b] = true end
-    end
+    if m == 3 and s[3] ~= b then s[3] = b; s[2] = s[2] + 1 end -- damage taken is timed by the seconds I was hit
     local t = g == me and buckets[m] -- only damage, healing and taken have a rolling rate here
     if t then
         local u = ubuckets[m]
         t[b] = (t[b] or 0) + amount; u[b] = (u[b] or 0) + useful
     end
+end
+
+-- activity comes from what a player does, not from what lands: DoT and HoT ticks, pets and procs don't count
+-- a channel logs only its start, so the driver also polls for one (see OnUpdate)
+local ACTIONS = { SPELL_CAST_START = true, SPELL_CAST_SUCCESS = true, SWING_DAMAGE = true, SWING_MISSED = true, RANGE_DAMAGE = true, RANGE_MISSED = true }
+local function Act(g)
+    local b = floor(GetTime())
+    local a = busy[g]; if not a then a = { 0, -GAP - 1 }; busy[g] = a end
+    if a[2] == b then return end
+    for t = b - a[2] <= GAP and a[2] + 1 or b, b do -- a short pause (cast time, global cooldown, swing timer) is active too
+        a[1] = a[1] + 1
+        if g == me then mybusy[t] = true end
+    end
+    a[2] = b
 end
 
 local function Rate(m, useful) -- my rolling rate over the active seconds of the window: idle seconds don't count
@@ -129,7 +138,7 @@ end
 local function Avg(m, g, useful) -- average over active seconds, and the total it comes from
     local s = stat[m][g]; if not s then return 0, 0 end
     local total = s[useful and 4 or 1]
-    local n = m == 3 and s[2] or busy[g] and busy[g][1] or 0 -- threat without any damage or healing has no time: 0
+    local n = m == 3 and s[2] or busy[g] and busy[g][1] or 0 -- no cast or attack seen: no time, 0
     return n > 0 and total / n or 0, total
 end
 
@@ -660,6 +669,7 @@ f:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
 for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
 f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9)
     if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
+        if ACTIONS[e] and roster[sg] and not frozen then Act(sg) end
         local h = CLEU[e]; if h then h(sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9) end
         return
     end
@@ -693,6 +703,7 @@ f:SetScript("OnUpdate", function(_, dt)
     local combat = UnitAffectingCombat("player")
     if combat then
         lastCombat = now
+        for g, p in pairs(roster) do if UnitChannelInfo(p.unit) then Act(g) end end -- Blizzard, Tranquility: active for the whole channel
         if not (hide[4] and hide[5] and hide[6]) then SampleThreat(elapsed) end -- threat is only sampled while a threat number is shown
     end
     if not frozen then hovered = nil end -- rebuild an open tooltip while its numbers move; before the line below, for one last rebuild
