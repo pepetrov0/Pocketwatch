@@ -1,6 +1,6 @@
 ## Interface: 30300
 ## Title: Pocketwatch
-## Notes: Tiny personal meter: rolling DPS, HPS, DTPS, TPS and threat lead in combat, the fight's averages after it, with a ranking on hover. Use /pw.
+## Notes: Tiny personal meter: the numbers you pick, rolling in combat, the fight's averages after it, with a ranking on hover. Use /pw.
 ## Author: Petar Petrov
 ## Version: 2.4.0
 ## SavedVariablesPerCharacter: PocketwatchDB

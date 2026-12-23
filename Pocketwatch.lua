@@ -5,7 +5,6 @@ local function LogLoad(hint) Log("v" .. ADDON_VERSION .. " loaded." .. (hint and
 
 local WINDOW, MAX_ROWS = 30, 10 -- seconds of rolling average in combat; rows in the hover tooltip
 local GAP = 5 -- seconds: a longer pause between two casts or attacks is idle time
-local RATE = { "DPS", "HPS", "DTPS", "TPS", "Lead", "ETA" } -- the first four are stat slots with a tooltip; the last two only mean something in combat
 
 -- absorb shields by spell id (Skada's list: potions, trinkets, items, boss shields, talents), the damage they soak is credited to their caster as healing
 -- { prio: which soaks first when several are up, as the server does; only: the one damage school it covers; skip: the one it never covers; none: damage of this school is not credited at all }
@@ -35,7 +34,7 @@ Rule({ 9, only = 32 }, 6229, 11739, 11740, 28610, 47890, 47891)         -- Shado
 Rule({ 9, none = 4 }, 65686)                                            -- Twin Val'kyr Light Essence: fire damage isn't credited
 Rule({ 9, none = 32 }, 65684)                                           -- Dark Essence: shadow damage isn't credited
 
-local THREAT, FRIENDLY = 4, 5 -- stat slots after damage, healing and damage taken (RATE and cfg.hide index 5 is Lead instead)
+local THREAT, FRIENDLY = 4, 5 -- stat slots after damage, healing and damage taken
 local roster, pets = {}, {} -- guid -> {name, class, unit} / guid -> owner guid
 local miss = {} -- guid -> time of a failed owner lookup: the tooltip lookup is slow, so it is retried after 2s, not on every event
 local marks = {} -- Mark of Blood: marked mob guid -> the Death Knight who gets credit for the heals it causes
@@ -44,10 +43,11 @@ local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amo
 local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, seconds hit, last second hit, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
 local busy, mybusy = {}, {} -- activity (casting and attacking): guid -> { seconds, last second } / second -> true for me
 local me, closed -- closed: Hide picked in the right-click menu, hidden until the next fight
+local seen = -999 -- when the cursor was last on the meter: restarts the auto-hide timer
 local frozen = true -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
-local setup = false -- /pw setup: the meter stays open for moving, showing sample data out of combat
-local cfg -- settings of the active talent spec of this character: { hide, show, ..., [frame name] = position }
-local raw -- count overkill and overheal: opted into from the menu, never saved, so every login starts useful only
+local config = false -- /pw configure: the meter stays open for moving, showing sample data out of combat
+local db -- settings of this character: { disabled, autohide, pos, font, spec }
+local cfg -- the active talent spec's: { n = number of cells, cells = { METRIC index per cell } }
 
 ---------------------------------------------------------------- roster
 local function AddMember(u, p)
@@ -174,7 +174,7 @@ end
 
 -- lead: my threat minus the highest in the group (+ I am on top, - someone, the tank, is ahead)
 -- eta: seconds until the gap closes at the current rates (someone catches me, or I catch the top), nil if it is not closing
-local others = {} -- scratch for Lead, reused so the 5 Hz refresh allocates nothing
+local others = {} -- scratch for Lead, reused so the 2 Hz refresh allocates nothing
 local function Lead()
     if not UnitExists("target") or not UnitCanAttack("player", "target") then return end
     local mine = select(5, UnitDetailedThreatSituation("player", "target")) or 0
@@ -257,6 +257,7 @@ local function OnHeal(sg, _, sf, _, _, _, a1, _, _, a4, a5)
 end
 local function OnAura(sg, _, sf, dg, _, df, a1)
     if a1 == 49005 then marks[dg] = Owner(sg, sf); return end -- Mark of Blood
+    if frozen then return end -- shields are wiped and re-read from buffs when a fight starts
     local r = SHIELDS[a1]; if not (r and Mine(dg, df)) then return end
     local t = shields[dg]; if not t then t = {}; shields[dg] = t end
     local s = t[a1]; if not s then s = { nil, GetTime(), r }; t[a1] = s end
@@ -265,6 +266,7 @@ local function OnAura(sg, _, sf, dg, _, df, a1)
 end
 local function OnAuraRemoved(_, _, _, dg, _, _, a1)
     if a1 == 49005 then marks[dg] = nil; return end
+    if frozen then return end
     local s = shields[dg] and shields[dg][a1]; if s then s.gone = GetTime() end
 end
 local CLEU = {
@@ -279,89 +281,99 @@ local CLEU = {
 ---------------------------------------------------------------- UI: stock tooltip frame and fonts
 local PAD = 8
 
-local DEFAULT = {}
-local function Frame(name, x, y, width, height)
+local POS = { "CENTER", 0, -120 }
+local function Frame(name, width, height)
     local w = CreateFrame("Frame", name, UIParent)
     w:SetSize(width, height)
-    w:SetPoint("CENTER", x, y)
-    DEFAULT[name] = { "CENTER", x, y }
+    w:SetPoint(unpack(POS))
     w:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
         tile = true, tileSize = 16, edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
     w:SetBackdropColor(TOOLTIP_DEFAULT_BACKGROUND_COLOR.r, TOOLTIP_DEFAULT_BACKGROUND_COLOR.g, TOOLTIP_DEFAULT_BACKGROUND_COLOR.b)
     w:SetBackdropBorderColor(TOOLTIP_DEFAULT_COLOR.r, TOOLTIP_DEFAULT_COLOR.g, TOOLTIP_DEFAULT_COLOR.b)
     w:SetMovable(true); w:EnableMouse(true); w:RegisterForDrag("LeftButton")
     w:SetClampedToScreen(true); w:Hide()
-    w:SetScript("OnDragStart", function(self) if setup then self:StartMoving() end end)
+    w:SetScript("OnDragStart", function(self) if config then self:StartMoving() end end)
     w:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
         local p, _, _, px, py = self:GetPoint()
-        cfg[name] = { p, px, py }
+        db.pos = { p, px, py }
     end)
     return w
 end
 
+-- what a cell can show, in scroll order: captions in combat / after it; slot: the stat slot behind it (none: combat only, no ranking)
+local METRIC = {
+    { name = "Damage", rate = "DPS", avg = "DMG", slot = 1 },
+    { name = "Useful Damage", rate = "uDPS", avg = "uDMG", slot = 1, useful = true },
+    { name = "Healing", rate = "HPS", avg = "HEAL", slot = 2 },
+    { name = "Useful Healing", rate = "uHPS", avg = "uHEAL", slot = 2, useful = true },
+    { name = "Damage Taken", rate = "DTPS", avg = "TKN", slot = 3, useful = true },
+    { name = "Threat", rate = "TPS", avg = "THRT", slot = THREAT },
+    { name = "Lead", rate = "Lead", avg = "Lead" },
+    { name = "ETA", rate = "ETA", avg = "ETA" },
+}
+local MAX_CELLS = 8
+local CELLS = { 2, 4, 5, 6, 7, 8, 1, 3 } -- what each cell shows until switched; the first six by default
+local function Shown(i) return cfg.cells[i] or CELLS[i] end -- METRIC index of cell i
+
 -- me only: rolling rates in combat, the fight's averages after it
-local CELL = 44
-local live = Frame("PocketwatchLive", 0, -120, 6 * CELL + 2 * PAD, 38)
+local CELL, DEFAULT_N = 44, 6
+local live = Frame("PocketwatchLive", DEFAULT_N * CELL + 2 * PAD, 38)
 local cells, caps = {}, {}
-for i = 1, 6 do
+for i = 1, MAX_CELLS do
     cells[i] = live:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     caps[i] = live:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    caps[i]:SetText(RATE[i])
 end
 local Scale -- ("num"/"lbl") -> how much bigger than the default the chosen font size is; defined with the fonts
-local order, cellW = {}, CELL -- visible columns left to right and their width, to find the hovered one
-local function LayoutLive() -- only the numbers I chose to show, packed left, window shrinks to fit
-    local n = 0
+local cellW = CELL -- column width, to find the hovered one
+local function LayoutLive() -- as many columns as I chose, window sized to fit
     cellW = CELL * max(Scale("num"), Scale("lbl")) -- columns grow with the text
-    wipe(order)
-    for i = 1, 6 do
-        if cfg.hide[i] then cells[i]:Hide(); caps[i]:Hide()
+    for i = 1, MAX_CELLS do
+        if i > cfg.n then cells[i]:Hide(); caps[i]:Hide()
         else
-            n = n + 1; order[n] = i
-            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (n - .5) * cellW, -PAD)
-            caps[i]:ClearAllPoints(); caps[i]:SetPoint("BOTTOM", live, "BOTTOMLEFT", PAD + (n - .5) * cellW, PAD) -- pinned to the bottom: same margin as the top
+            cells[i]:ClearAllPoints(); cells[i]:SetPoint("TOP", live, "TOPLEFT", PAD + (i - .5) * cellW, -PAD)
+            caps[i]:ClearAllPoints(); caps[i]:SetPoint("BOTTOM", live, "BOTTOMLEFT", PAD + (i - .5) * cellW, PAD) -- pinned to the bottom: same margin as the top
             cells[i]:Show(); caps[i]:Show()
         end
     end
-    live:SetWidth(max(n, 1) * cellW + 2 * PAD)
+    live:SetWidth(cfg.n * cellW + 2 * PAD)
     -- rows are pinned top and bottom, so any error in this estimate only widens the gap between them
     live:SetHeight(2 * PAD + 1.05 * (select(2, cells[1]:GetFont()) + select(2, caps[1]:GetFont())))
+end
+
+local function Column() -- the cell under the cursor, found from its position, so no child frames get in the way of right-click and drag
+    local x = GetCursorPosition() / live:GetEffectiveScale() - live:GetLeft() - PAD
+    return max(1, min(cfg.n, floor(x / cellW) + 1))
 end
 
 local function Fmt(v) return v >= 1e6 and format("%.2fm", v / 1e6) or v >= 1e3 and format("%.1fk", v / 1e3) or format("%d", v) end
 
 local function Put(fs, text) if fs.last ~= text then fs.last = text; fs:SetText(text) end end -- SetText only when it changed
 
-local SAMPLE_LIVE = { "12.3k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" }
+local SAMPLE = { "12.9k", "12.3k", "9.4k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" } -- by METRIC index
 
 local function Color(i, c) if cells[i].color ~= c then cells[i].color = c; cells[i]:SetTextColor(c.r, c.g, c.b) end end
 
-local AVG = { "DMG", "HEAL", "TKN", "THRT" } -- captions while the numbers are the fight's averages
-
 local function RefreshLive(combat)
-    local hide = cfg.hide
-    local dummy = setup and not combat
-    local names = (combat or dummy) and RATE or AVG
-    for i = 1, 4 do Put(caps[i], names[i]) end
-    if dummy then
-        for i, t in ipairs(SAMPLE_LIVE) do Put(cells[i], t) end
-        Color(5, GREEN_FONT_COLOR)
-        return
+    local dummy = config and not combat
+    local lead, eta
+    if combat then lead, eta = Lead() end
+    for i = 1, cfg.n do
+        local id = Shown(i)
+        local m = METRIC[id]
+        local text, color = "--", HIGHLIGHT_FONT_COLOR
+        if dummy then
+            text = SAMPLE[id]
+            if m.name == "Lead" then color = GREEN_FONT_COLOR end
+        elseif m.slot == THREAT and combat then text = Fmt(max(ThreatRate(me), 0))
+        elseif m.slot then text = Fmt(combat and Rate(m.slot, m.useful) or Avg(m.slot, me, m.useful)) -- after the fight: its averages
+        elseif m.name == "Lead" then
+            if lead then text, color = (lead >= 0 and "+" or "-") .. Fmt(abs(lead)), lead >= 0 and GREEN_FONT_COLOR or RED_FONT_COLOR end
+        elseif eta and eta < 100 then text = format("%s%ds", lead >= 0 and "+" or "-", eta) -- same sign as Lead: + I am on top, - someone is ahead
+        end
+        Put(caps[i], (combat or dummy) and m.rate or m.avg)
+        Put(cells[i], text); Color(i, color)
     end
-    if not combat then -- the fight's averages
-        for i = 1, 4 do if not hide[i] then Put(cells[i], Fmt(Avg(i, me, not raw))) end end
-        Color(5, HIGHLIGHT_FONT_COLOR); Put(cells[5], "--"); Put(cells[6], "--")
-        return
-    end
-    for i = 1, 3 do if not hide[i] then Put(cells[i], Fmt(Rate(i, not raw))) end end
-    if not hide[4] then Put(cells[4], Fmt(max(ThreatRate(me), 0))) end
-    if hide[5] and hide[6] then return end
-    local lead, eta = Lead()
-    local c = not lead and HIGHLIGHT_FONT_COLOR or lead >= 0 and GREEN_FONT_COLOR or RED_FONT_COLOR
-    Color(5, c)
-    Put(cells[5], lead and (lead >= 0 and "+" or "-") .. Fmt(abs(lead)) or "--")
-    Put(cells[6], eta and eta < 100 and format("%s%ds", lead >= 0 and "+" or "-", eta) or "--") -- same sign as Lead: + I am on top, - someone is ahead
 end
 
 -- the fight goes on while anyone in the group is in combat: my death, Feign Death or Vanish doesn't end it
@@ -373,15 +385,15 @@ local function InCombat()
     return false
 end
 
----------------------------------------------------------------- tooltip: the fight's averages of my class (or the group) for the hovered number
+---------------------------------------------------------------- tooltip: the fight's averages of the group (or my class) for the hovered number
 local list, pool = {}, {} -- sorted rows / their reusable entry tables
 local function ByValue(a, b) return a.v > b.v end
 
-local TITLE = { "Damage", "Healing", "Damage Taken", "Threat", "Friendly Damage" } -- by stat slot
+local FF = { name = "Friendly Damage", slot = FRIENDLY } -- ranked under damage, not a cell
 
-local function Section(m, size) -- adds the ranking of one stat slot, size rows long, to the tooltip
-    local everyone = IsShiftKeyDown()
-    local useful = m < THREAT and not raw
+local function Section(metric, size) -- adds the ranking of one metric, size rows long, to the tooltip
+    local m, useful = metric.slot, metric.useful
+    local everyone = not IsShiftKeyDown()
     local class, n = roster[me] and roster[me].class, 0
     for g, p in pairs(roster) do
         local v, total = Avg(m, g, useful)
@@ -396,7 +408,7 @@ local function Section(m, size) -- adds the ranking of one stat slot, size rows 
     for i = #list, n + 1, -1 do list[i] = nil end
     table.sort(list, ByValue)
     if GameTooltip:NumLines() > 0 then GameTooltip:AddLine(" ") end
-    GameTooltip:AddDoubleLine("Average " .. TITLE[m] .. (useful and " (useful)" or ""), everyone and "group" or "your class")
+    GameTooltip:AddDoubleLine("Average " .. metric.name, everyone and "group" or "your class")
     for i = 1, min(n, size) do
         local rank = i
         if i == MAX_ROWS then -- in the full ranking always show me: if I'm below the top rows, I take the last one
@@ -408,37 +420,47 @@ local function Section(m, size) -- adds the ranking of one stat slot, size rows 
     end
 end
 
-local ALL = { 1, FRIENDLY, 2, 3, THREAT } -- stat slots in the order of the Ctrl overview
+local ALL = { METRIC[1], METRIC[2], FF, METRIC[3], METRIC[4], METRIC[5], METRIC[6] } -- the Ctrl overview
 
-local function ShowTip(m) -- m: stat slot, or 0 for the top three of everything
+local function ShowTip(id) -- id: METRIC index, or 0 for the top three of everything
     GameTooltip:SetOwner(live, "ANCHOR_TOP")
-    if m == 0 then
+    if id == 0 then
         local combat = InCombat()
-        for _, slot in ipairs(ALL) do if slot ~= THREAT or combat then Section(slot, 3) end end -- threat means nothing after the fight
+        for _, m in ipairs(ALL) do if m.slot ~= THREAT or combat then Section(m, 3) end end -- threat means nothing after the fight
     else
-        Section(m, MAX_ROWS)
-        if m == 1 then Section(FRIENDLY, MAX_ROWS) end
+        Section(METRIC[id], MAX_ROWS)
+        if METRIC[id].slot == 1 then Section(FF, MAX_ROWS) end
     end
     GameTooltip:AddLine(" ")
-    GameTooltip:AddLine("Shift: whole group    Ctrl: top 3 of everything", GRAY_FONT_COLOR.r, GRAY_FONT_COLOR.g, GRAY_FONT_COLOR.b)
+    GameTooltip:AddLine("Shift: your class    Ctrl: top 3 of everything", GRAY_FONT_COLOR.r, GRAY_FONT_COLOR.g, GRAY_FONT_COLOR.b)
     GameTooltip:Show()
 end
 
-local hovered -- what the tooltip shows: stat slot and whether Shift is down
-local function Hover() -- the column is found from the cursor, so no child frames get in the way of right-click and drag
-    local m, key
-    if GetMouseFocus() == live and not setup and not DropDownList1:IsShown() then -- focus: not when covered by another window
-        local x = GetCursorPosition() / live:GetEffectiveScale() - live:GetLeft() - PAD
-        m = order[floor(x / cellW) + 1]
-        if IsControlKeyDown() then m = 0 elseif m and m > 4 then m = nil end
-        key = m and m * 2 + (IsShiftKeyDown() and 1 or 0)
+local hovered -- what the tooltip shows: METRIC index (0: overview) and whether Shift is down
+local function Hover()
+    local id, key
+    if GetMouseFocus() == live then seen = GetTime() end
+    if GetMouseFocus() == live and not config and not DropDownList1:IsShown() then -- focus: not when covered by another window
+        id = Shown(Column())
+        if IsControlKeyDown() then id = 0 elseif not METRIC[id].slot then id = nil end
+        key = id and id * 2 + (IsShiftKeyDown() and 1 or 0)
     end
-    if m and (key ~= hovered or not GameTooltip:IsOwned(live)) then ShowTip(m)
-    elseif not m and GameTooltip:IsOwned(live) then GameTooltip:Hide() end
+    if id and (key ~= hovered or not GameTooltip:IsOwned(live)) then ShowTip(id)
+    elseif not id and GameTooltip:IsOwned(live) then GameTooltip:Hide() end
     hovered = key
 end
 live:SetScript("OnUpdate", Hover)
 live:SetScript("OnHide", function() hovered = nil; if GameTooltip:IsOwned(live) then GameTooltip:Hide() end end)
+
+local function SetCell(i, id)
+    cfg.cells[i] = id
+    RefreshLive(InCombat()) -- now, not at the next tick
+end
+live:EnableMouseWheel(true)
+live:SetScript("OnMouseWheel", function(_, delta) -- down: next, up: previous
+    local i = Column()
+    SetCell(i, (Shown(i) - 1 - delta) % #METRIC + 1)
+end)
 
 ---------------------------------------------------------------- fonts: numbers use the combat face, labels the default one; each has a size
 local GROUPS = { num = cells, lbl = caps } -- numbers / labels
@@ -446,11 +468,10 @@ for _, g in pairs(GROUPS) do
     for _, fs in ipairs(g) do fs.baseFont, fs.baseSize = fs:GetFont() end
 end
 
-local function FontOpt(k) -- settings from older versions lack them
-    cfg.font = cfg.font or {}
-    cfg.font.live = cfg.font.live or {}
-    cfg.font.live[k] = cfg.font.live[k] or {}
-    return cfg.font.live[k]
+local function FontOpt(k)
+    db.font = db.font or {}
+    db.font[k] = db.font[k] or {}
+    return db.font[k]
 end
 
 function Scale(k)
@@ -488,56 +509,89 @@ local function Open(list) EasyMenu(list, menu, "cursor", 0, 0, "MENU") end
 
 local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
 
-local function ToggleSetup()
-    setup = not setup
-    Log("setup mode: " .. OnOff(setup) .. (setup and ". Drag to move, right-click for settings, Setup or /pw setup again to release." or "."))
+local function SetEnabled(on)
+    db.disabled, closed, seen = not on or nil, nil, GetTime() -- restart auto-hide, or enabling could show nothing
+    if on then Log("enabled.") return end
+    config = false; live:Hide()
+    Log("disabled. Type /pw enable to bring it back.")
+end
+
+local function ToggleConfig()
+    config, seen = not config, GetTime() -- leaving must not auto-hide at once
+    Log("configure mode: " .. OnOff(config) .. (config and ". Drag to move, right-click for settings, Configure or /pw configure again to release." or "."))
 end
 
 live:SetScript("OnMouseUp", function(_, b)
     if b ~= "RightButton" or UnitAffectingCombat("player") then return end
-    local list = { { text = "Pocketwatch", isTitle = true, notCheckable = true } }
-    for i = 1, 6 do
-        list[#list + 1] = { text = i <= 4 and TITLE[i] or RATE[i], isNotRadio = true, checked = not cfg.hide[i],
-            func = function() cfg.hide[i] = not cfg.hide[i] or nil; LayoutLive() end }
-    end
-    if setup then -- overkill/overheal, show, fonts and the settings string
-        list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
-        list[#list + 1] = { text = "Without overkill/overheal", isNotRadio = true, checked = not raw,
-            func = function() raw = not raw end }
-        local sub = {}
-        for _, e in ipairs({ { "Never", "never" }, { "In combat", "combat" }, { "Always" } }) do
-            sub[#sub + 1] = { text = e[1], isNotRadio = true, checked = cfg.show == e[2],
-                func = function() cfg.show = e[2]; closed = nil; CloseDropDownMenus() end }
+    local i = Column()
+    local list = {}
+    if not config then -- the clicked cell's choices; configure has the addon's settings only
+        list[1] = { text = "Cell " .. i, isTitle = true, notCheckable = true }
+        for id, m in ipairs(METRIC) do
+            list[#list + 1] = { text = m.name, checked = Shown(i) == id, func = function() SetCell(i, id) end }
         end
-        list[#list + 1] = { text = "Show", hasArrow = true, notCheckable = true, menuList = sub }
+    end
+    list[#list + 1] = { text = "Pocketwatch", isTitle = true, notCheckable = true }
+    if config then -- cell count, fonts, the settings string and disabling
+        list[#list + 1] = { text = db.disabled and "Enable" or "Disable", notCheckable = true, func = function() SetEnabled(db.disabled) end }
+        local counts = {}
+        for n = 1, MAX_CELLS do
+            counts[n] = { text = n, checked = cfg.n == n,
+                func = function() cfg.n = n; LayoutLive(); RefreshLive(InCombat()); CloseDropDownMenus() end }
+        end
+        list[#list + 1] = { text = "Cells", hasArrow = true, notCheckable = true, menuList = counts }
         AddSizeMenu(list)
+        local delays = {}
+        for _, v in ipairs({ 0, 5, 10, 15, 30, 60, 120 }) do
+            local secs = v > 0 and v or nil
+            delays[#delays + 1] = { text = secs and v .. " seconds" or "Off", checked = db.autohide == secs,
+                func = function() db.autohide = secs; CloseDropDownMenus() end }
+        end
+        list[#list + 1] = { text = "Auto-hide", hasArrow = true, notCheckable = true, menuList = delays }
         list[#list + 1] = { text = "Export", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_EXPORT") end }
         list[#list + 1] = { text = "Import", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_IMPORT") end }
     end
-    list[#list + 1] = { text = setup and "Leave setup" or "Setup", notCheckable = true, func = ToggleSetup }
-    if not setup then -- setup keeps the meter open
-        list[#list + 1] = { text = "Hide", notCheckable = true, func = function() closed = true; live:Hide() end }
-    end
+    list[#list + 1] = { text = config and "Leave configure" or "Configure", notCheckable = true, func = ToggleConfig }
+    if not config then list[#list + 1] = { text = "Hide", notCheckable = true, func = function() closed = true; live:Hide() end } end
     list[#list + 1] = { text = "Close", notCheckable = true } -- any click closes the menu
     Open(list)
 end)
 
----------------------------------------------------------------- settings: per character (SavedVariablesPerCharacter), per talent group
+---------------------------------------------------------------- settings: per character (SavedVariablesPerCharacter), cells per talent group
+local OLD = { 2, 4, 5, 6, 7, 8 } -- METRIC index of each value of 2.4 and older
+local function Migrate() -- up to 2.4 every setting was per spec and values were hidden by flags
+    local old = db.spec[GetActiveTalentGroup() or 1]
+    if not (old and old.hide) then old = select(2, next(db.spec)) end
+    if not (old and old.hide) then return end
+    db.show, db.font, db.pos = old.show, old.font and old.font.live, old[live:GetName()]
+    for g, c in pairs(db.spec) do
+        if c.hide then
+            local shown = {}
+            for i, id in ipairs(OLD) do if not c.hide[i] then shown[#shown + 1] = id end end
+            db.spec[g] = { n = max(#shown, 1), cells = shown }
+        end
+    end
+end
+
 local function LoadSpec()
     PocketwatchDB = PocketwatchDB or {}
-    PocketwatchDB.spec = PocketwatchDB.spec or {}
+    db = PocketwatchDB
+    db.spec = db.spec or {}
+    Migrate()
+    if db.show == "never" then db.disabled = true end -- the old Show setting: only "never" lives on, as disabled
+    db.show = nil
     local g = GetActiveTalentGroup() or 1
-    cfg = PocketwatchDB.spec[g]
+    cfg = db.spec[g]
     if not cfg then
-        cfg = { hide = {} } -- show: "never", "combat" (only while fighting), nil = always
-        PocketwatchDB.spec[g] = cfg
+        cfg = { n = DEFAULT_N, cells = {} }
+        db.spec[g] = cfg
     end
-    local p = cfg[live:GetName()] or DEFAULT[live:GetName()]
+    local p = db.pos or POS
     live:ClearAllPoints(); live:SetPoint(p[1], UIParent, p[1], p[2], p[3])
     ApplyFonts()
 end
 
----------------------------------------------------------------- export / import: the active spec's settings as base64 text
+---------------------------------------------------------------- export / import: the settings and the active spec's cells as base64 text
 local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 local function Encode(s)
@@ -567,43 +621,41 @@ local function Decode(s)
     return table.concat(out)
 end
 
-local SHOW = { [""] = true, never = true, combat = true }
 local POINT = { TOPLEFT = true, TOP = true, TOPRIGHT = true, LEFT = true, CENTER = true, RIGHT = true, BOTTOMLEFT = true, BOTTOM = true, BOTTOMRIGHT = true }
 
 local function Export()
-    local hide = ""
-    for i = 1, 6 do hide = hide .. (cfg.hide[i] and "1" or "0") end
-    local p = cfg[live:GetName()] or DEFAULT[live:GetName()]
-    local t = { "PW1", hide, cfg.show or "", "1", p[1], format("%.1f", p[2]), format("%.1f", p[3]) }
-    for _, k in ipairs({ "num", "lbl" }) do
-        t[#t + 1] = k == "num" and "1" or "0"; t[#t + 1] = FontOpt(k).size or ""; t[#t + 1] = "" -- face and outline are fixed, kept for the PW1 format
-    end
-    return Encode(table.concat(t, ";"))
+    local shown = ""
+    for i = 1, MAX_CELLS do shown = shown .. Shown(i) end
+    local p = db.pos or POS
+    return Encode(table.concat({ "PW2", cfg.n, shown, p[1], format("%.1f", p[2]), format("%.1f", p[3]),
+        FontOpt("num").size or "", FontOpt("lbl").size or "", db.autohide or "" }, ";"))
 end
 
-local function Parse(text) -- a settings table, or nil if anything is off: pasted text is never run or half applied
+local function Parse(text) -- the character and spec settings, or nil if anything is off: pasted text is never run or half applied
     local s = Decode((text:gsub("%s", ""))); if not s then return end
     local t = { strsplit(";", s) }
-    local x, y = tonumber(t[6]), tonumber(t[7])
-    if #t ~= 13 or t[1] ~= "PW1" or not t[2]:match("^[01][01][01][01][01][01]$") or not SHOW[t[3]] or not POINT[t[5]]
-        or not (x and y and abs(x) < 1e5 and abs(y) < 1e5) then return end
-    local c = { hide = {}, show = t[3] ~= "" and t[3] or nil, font = { live = {} } }
-    for i = 1, 6 do c.hide[i] = t[2]:sub(i, i) == "1" or nil end
-    c[live:GetName()] = { t[5], x, y }
+    local n, x, y = tonumber(t[2]), tonumber(t[5]), tonumber(t[6])
+    if #t ~= 9 or t[1] ~= "PW2" or not (t[2]:match("^%d$") and n >= 1 and n <= MAX_CELLS) or not t[3]:match("^[1-8][1-8][1-8][1-8][1-8][1-8][1-8][1-8]$")
+        or not POINT[t[4]] or not (x and y and abs(x) < 1e5 and abs(y) < 1e5) then return end
+    local char = { pos = { t[4], x, y }, font = {} }
     for i, k in ipairs({ "num", "lbl" }) do
-        local j = 5 + 3 * i -- 8, 11
-        local size = tonumber(t[j + 1])
-        if t[j + 1] ~= "" and not (size and size >= 8 and size <= 32) then return end
-        c.font.live[k] = { size = size }
+        local raw = t[6 + i]
+        local size = tonumber(raw)
+        if raw ~= "" and not (size and size >= 8 and size <= 32) then return end
+        char.font[k] = { size = size }
     end
-    return c
+    char.autohide = tonumber(t[9])
+    if t[9] ~= "" and not (char.autohide and char.autohide >= 1 and char.autohide <= 3600) then return end
+    local spec = { n = n, cells = {} }
+    for i = 1, MAX_CELLS do spec.cells[i] = tonumber(t[3]:sub(i, i)) end
+    return char, spec
 end
 
 local function Import(text)
-    local c = Parse(text)
-    if not c then Log("import failed: not a Pocketwatch settings string. Nothing changed."); return end
-    PocketwatchDB.spec[GetActiveTalentGroup() or 1] = c
-    closed = nil
+    local char, spec = Parse(text)
+    if not char then Log("import failed: not a Pocketwatch settings string. Nothing changed."); return end
+    db.pos, db.font, db.autohide = char.pos, char.font, char.autohide
+    db.spec[GetActiveTalentGroup() or 1] = spec
     LoadSpec()
     Log("settings imported.")
 end
@@ -627,22 +679,22 @@ local function Popup(name, text, button, onShow, onAccept)
     }
 end
 Popup("POCKETWATCH_EXPORT", "Pocketwatch settings: Ctrl+C to copy", OKAY, Export)
-Popup("POCKETWATCH_IMPORT", "Paste Pocketwatch settings: they replace this spec's", ACCEPT, function() return "" end, Import)
+Popup("POCKETWATCH_IMPORT", "Paste Pocketwatch settings: they replace yours and this spec's cells", ACCEPT, function() return "" end, Import)
 
 ---------------------------------------------------------------- driver (always shown, so it keeps sampling while the meter is hidden)
 local TICK = 0.5 -- seconds between refreshes
 local acc, lastCombat = 0, -999
 
 local function Status()
-    local shown = cfg.show == "combat" and "in combat" or cfg.show or "always"
-    Log(string.format("the meter shows %s. Setup mode: %s.", shown, OnOff(setup)))
+    Log(string.format("enabled: %s. Configure mode: %s.", OnOff(not db.disabled), OnOff(config)))
 end
 
 local function PrintHelp()
     Log("commands:")
-    DEFAULT_CHAT_FRAME:AddMessage("  /pw setup  - show the meter with sample data to move it and change settings, again to leave")
+    DEFAULT_CHAT_FRAME:AddMessage("  /pw configure  - show the meter with sample data to move it and change settings, again to leave")
+    DEFAULT_CHAT_FRAME:AddMessage("  /pw enable  - show the meter again after disabling it")
     DEFAULT_CHAT_FRAME:AddMessage("  /pw status  - show current settings")
-    DEFAULT_CHAT_FRAME:AddMessage("  hover a number for the ranking; right-click picks the values, Show and Text size are there during setup")
+    DEFAULT_CHAT_FRAME:AddMessage("  hover a number for the ranking; scroll or right-click a cell to switch it; Cells, Text size, Auto-hide and Disable are in configure mode")
 end
 
 SLASH_POCKETWATCH1 = "/pocketwatch"
@@ -650,8 +702,10 @@ SLASH_POCKETWATCH2 = "/pw"
 SlashCmdList["POCKETWATCH"] = function(msg)
     if not cfg then return end
     local cmd = strlower(strtrim(msg or ""))
-    if cmd == "setup" then
-        ToggleSetup()
+    if cmd == "configure" then
+        ToggleConfig()
+    elseif cmd == "enable" then
+        SetEnabled(true)
     elseif cmd == "status" then
         Status()
     else
@@ -671,6 +725,7 @@ f:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
 for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
 f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9)
     if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
+        if db and db.disabled then return end -- disabled: no tracking at all
         if ACTIONS[e] and roster[sg] and not frozen then Act(sg) end
         local h = CLEU[e]; if h then h(sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9) end
         return
@@ -679,10 +734,10 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     if ev == "PLAYER_REGEN_ENABLED" then
         lastCombat = GetTime(); acc = TICK -- switch to the averages now
     elseif ev == "PLAYER_REGEN_DISABLED" then
-        acc = TICK
-        if setup then setup = false; CloseDropDownMenus(); Log("setup mode: off, combat started.") end
+        acc, closed = TICK, nil
+        if config then config = false; CloseDropDownMenus(); Log("configure mode: off, combat started.") end
         if frozen then -- new fight: start every meter from zero (back from a battle res the same fight goes on)
-            closed = nil; frozen = false
+            frozen = false
             wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
             for m = 1, #stat do wipe(stat[m]) end
             for m = 1, #buckets do wipe(buckets[m]); wipe(ubuckets[m]) end
@@ -703,16 +758,17 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
 end)
 f:SetScript("OnUpdate", function(_, dt)
     acc = acc + dt; if acc < TICK then return end
-    local elapsed, now, hide = acc, GetTime(), cfg.hide
+    local elapsed, now = acc, GetTime()
     acc = 0
+    if db.disabled and not config then frozen = true return end -- already hidden; frozen, so the next fight starts from zero
     local combat = InCombat()
     if combat then
         lastCombat = now
         for g, p in pairs(roster) do if UnitCastingInfo(p.unit) or UnitChannelInfo(p.unit) then Act(g) end end -- long casts and channels: active throughout
-        if not (hide[4] and hide[5] and hide[6]) then SampleThreat(elapsed) end -- threat is only sampled while a threat number is shown
+        SampleThreat(elapsed) -- always, so a cell switched to threat mid-fight has the whole fight
     end
     if not frozen then hovered = nil end -- rebuild an open tooltip while its numbers move; before the line below, for one last rebuild
     frozen = not combat and now - lastCombat >= 2 -- 2s: late log events after combat ends
-    local show = cfg.show
-    if setup or show ~= "never" and (combat or not show and not closed) then live:Show(); RefreshLive(combat) else live:Hide() end
+    local idle = db.autohide and not combat and now - max(lastCombat, seen) >= db.autohide -- from the fight's end or the last hover
+    if config or not (db.disabled or closed or idle) then live:Show(); RefreshLive(combat) else live:Hide() end
 end)
