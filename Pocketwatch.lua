@@ -4,7 +4,7 @@ local function Log(msg) DEFAULT_CHAT_FRAME:AddMessage(TAG .. " " .. msg) end
 local function LogLoad(hint) Log("v" .. ADDON_VERSION .. " loaded." .. (hint and (" " .. hint) or "")) end
 
 local WINDOW, MAX_ROWS = 30, 10 -- seconds of rolling average in combat; rows in the hover tooltip
-local GAP = 3 -- seconds: a longer pause between two casts or attacks is idle time
+local GAP = 5 -- seconds: a longer pause between two casts or attacks is idle time
 local RATE = { "DPS", "HPS", "DTPS", "TPS", "Lead", "ETA" } -- the first four are stat slots with a tooltip; the last two only mean something in combat
 
 -- absorb shields by spell id (Skada's list: potions, trinkets, items, boss shields, talents), the damage they soak is credited to their caster as healing
