@@ -56,7 +56,7 @@ The meter is always shown by default: live numbers in combat, the last fight's a
 
 ### Settings
 
-Right-click the meter to choose which values to show, hide overkill/overheal, or close it. During `/pw setup` the same menu also sets when the meter shows (**Never**, **In combat** or **Always**) and the fonts. At the bottom, **Export** shows the current spec's settings as a text string and **Import** replaces them with a pasted one, to copy a setup between specs or characters. Right-click does nothing in combat.
+Right-click the meter to choose which values to show, toggle setup mode, hide it until the next fight, or close the menu. In setup mode the same menu also sets whether overkill/overheal count, when the meter shows (**Never**, **In combat** or **Always**) and the **Text size** of labels and counters. **Export** shows the current spec's settings as a text string and **Import** replaces them with a pasted one, to copy a setup between specs or characters. Right-click does nothing in combat. Overkill and overheal are left out after every login or `/reload`; untick **Without overkill/overheal** in setup mode to count them until the next one.
 
 > [!TIP]
 > Run `/pw setup` first: drag the meter where you want it, then right-click it to adjust everything.
@@ -67,7 +67,7 @@ Pocketwatch reads the combat log. Your own live rates are averaged over the last
 
 ## FAQ
 
-**Where are the font settings?**
+**Where are the font size settings?**
 Run `/pw setup`, then right-click the meter.
 
 **Can I see other classes?**

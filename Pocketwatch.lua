@@ -43,10 +43,11 @@ local shields = {} -- victim guid -> spell id -> { caster guid, applied time, SH
 local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
 local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, seconds hit, last second hit, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
 local busy, mybusy = {}, {} -- activity (casting and attacking): guid -> { seconds, last second } / second -> true for me
-local me, closed -- closed: hidden from the right-click menu until the next fight
+local me, closed -- closed: Hide picked in the right-click menu, hidden until the next fight
 local frozen = true -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
 local setup = false -- /pw setup: the meter stays open for moving, showing sample data out of combat
-local cfg -- settings of the active talent spec of this character: { hide, show, useful, ..., [frame name] = position }
+local cfg -- settings of the active talent spec of this character: { hide, show, ..., [frame name] = position }
+local raw -- count overkill and overheal: opted into from the menu, never saved, so every login starts useful only
 
 ---------------------------------------------------------------- roster
 local function AddMember(u, p)
@@ -349,11 +350,11 @@ local function RefreshLive(combat)
         return
     end
     if not combat then -- the fight's averages
-        for i = 1, 4 do if not hide[i] then Put(cells[i], Fmt(Avg(i, me, cfg.useful))) end end
+        for i = 1, 4 do if not hide[i] then Put(cells[i], Fmt(Avg(i, me, not raw))) end end
         Color(5, HIGHLIGHT_FONT_COLOR); Put(cells[5], "--"); Put(cells[6], "--")
         return
     end
-    for i = 1, 3 do if not hide[i] then Put(cells[i], Fmt(Rate(i, cfg.useful))) end end
+    for i = 1, 3 do if not hide[i] then Put(cells[i], Fmt(Rate(i, not raw))) end end
     if not hide[4] then Put(cells[4], Fmt(max(ThreatRate(me), 0))) end
     if hide[5] and hide[6] then return end
     local lead, eta = Lead()
@@ -380,7 +381,7 @@ local TITLE = { "Damage", "Healing", "Damage Taken", "Threat", "Friendly Damage"
 
 local function Section(m, size) -- adds the ranking of one stat slot, size rows long, to the tooltip
     local everyone = IsShiftKeyDown()
-    local useful = m < THREAT and cfg.useful
+    local useful = m < THREAT and not raw
     local class, n = roster[me] and roster[me].class, 0
     for g, p in pairs(roster) do
         local v, total = Avg(m, g, useful)
@@ -439,7 +440,7 @@ end
 live:SetScript("OnUpdate", Hover)
 live:SetScript("OnHide", function() hovered = nil; if GameTooltip:IsOwned(live) then GameTooltip:Hide() end end)
 
----------------------------------------------------------------- fonts: numbers and labels each get face (default/combat), size, outline
+---------------------------------------------------------------- fonts: numbers use the combat face, labels the default one; each has a size
 local GROUPS = { num = cells, lbl = caps } -- numbers / labels
 for _, g in pairs(GROUPS) do
     for _, fs in ipairs(g) do fs.baseFont, fs.baseSize = fs:GetFont() end
@@ -448,7 +449,7 @@ end
 local function FontOpt(k) -- settings from older versions lack them
     cfg.font = cfg.font or {}
     cfg.font.live = cfg.font.live or {}
-    cfg.font.live[k] = cfg.font.live[k] or { combat = k == "num" or nil }
+    cfg.font.live[k] = cfg.font.live[k] or {}
     return cfg.font.live[k]
 end
 
@@ -462,41 +463,35 @@ local function ApplyFonts()
     local combat = E and E.media.combatFont or DAMAGE_TEXT_FONT
     for k, g in pairs(GROUPS) do
         local o = FontOpt(k)
-        for _, fs in ipairs(g) do fs:SetFont(o.combat and combat or fs.baseFont, o.size or fs.baseSize, o.outline) end
+        for _, fs in ipairs(g) do fs:SetFont(k == "num" and combat or fs.baseFont, o.size or fs.baseSize) end
     end
     LayoutLive()
 end
 
-local function FontMenu(k, text) -- three entries, each a one-level submenu (ElvUI skins no deeper)
-    local o = FontOpt(k)
-    local function Set(field, v) return function() o[field] = v; ApplyFonts(); CloseDropDownMenus() end end
-    local face = {
-        { text = "Default", isNotRadio = true, checked = not o.combat, func = Set("combat", nil) },
-        { text = "Combat", isNotRadio = true, checked = o.combat, func = Set("combat", true) },
-    }
-    local size = { { text = "Default", isNotRadio = true, checked = not o.size, func = Set("size", nil) } }
-    for _, v in ipairs({ 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32 }) do
-        size[#size + 1] = { text = v, isNotRadio = true, checked = o.size == v, func = Set("size", v) }
+local function AddSizeMenu(list) -- one submenu for both: ElvUI skins no deeper
+    local sizes = {}
+    for _, k in ipairs({ "lbl", "num" }) do
+        local o = FontOpt(k)
+        local function Set(v) return function() o.size = v; ApplyFonts(); CloseDropDownMenus() end end
+        sizes[#sizes + 1] = { text = k == "num" and "Counter" or "Label", isTitle = true, notCheckable = true }
+        sizes[#sizes + 1] = { text = "Default", isNotRadio = true, checked = not o.size, func = Set(nil) }
+        for _, v in ipairs({ 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32 }) do
+            sizes[#sizes + 1] = { text = v, isNotRadio = true, checked = o.size == v, func = Set(v) }
+        end
     end
-    local outline = {}
-    for _, e in ipairs({ { "None" }, { "Outline", "OUTLINE" }, { "Thick", "THICKOUTLINE" } }) do
-        outline[#outline + 1] = { text = e[1], isNotRadio = true, checked = o.outline == e[2], func = Set("outline", e[2]) }
-    end
-    return { text = text .. " face", hasArrow = true, notCheckable = true, menuList = face },
-        { text = text .. " size", hasArrow = true, notCheckable = true, menuList = size },
-        { text = text .. " outline", hasArrow = true, notCheckable = true, menuList = outline }
-end
-
-local function AddFontMenus(list)
-    for _, k in ipairs({ "num", "lbl" }) do
-        local a, b, c = FontMenu(k, k == "num" and "Number" or "Label")
-        list[#list + 1] = a; list[#list + 1] = b; list[#list + 1] = c
-    end
+    list[#list + 1] = { text = "Text size", hasArrow = true, notCheckable = true, menuList = sizes }
 end
 
 ---------------------------------------------------------------- right-click menus (stock dropdown)
 local menu = CreateFrame("Frame", "PocketwatchMenu", UIParent, "UIDropDownMenuTemplate")
 local function Open(list) EasyMenu(list, menu, "cursor", 0, 0, "MENU") end
+
+local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
+
+local function ToggleSetup()
+    setup = not setup
+    Log("setup mode: " .. OnOff(setup) .. (setup and ". Drag to move, right-click for settings, Setup or /pw setup again to release." or "."))
+end
 
 live:SetScript("OnMouseUp", function(_, b)
     if b ~= "RightButton" or UnitAffectingCombat("player") then return end
@@ -505,22 +500,25 @@ live:SetScript("OnMouseUp", function(_, b)
         list[#list + 1] = { text = i <= 4 and TITLE[i] or RATE[i], isNotRadio = true, checked = not cfg.hide[i],
             func = function() cfg.hide[i] = not cfg.hide[i] or nil; LayoutLive() end }
     end
-    list[#list + 1] = { text = "Without overkill/overheal", isNotRadio = true, checked = cfg.useful,
-        func = function() cfg.useful = not cfg.useful or nil end }
-    if not setup then -- the rest (show, fonts) is only for /pw setup
-        list[#list + 1] = { text = "Close", notCheckable = true, func = function() closed = true; live:Hide() end }
-        Open(list); return
+    if setup then -- overkill/overheal, show, fonts and the settings string
+        list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
+        list[#list + 1] = { text = "Without overkill/overheal", isNotRadio = true, checked = not raw,
+            func = function() raw = not raw end }
+        local sub = {}
+        for _, e in ipairs({ { "Never", "never" }, { "In combat", "combat" }, { "Always" } }) do
+            sub[#sub + 1] = { text = e[1], isNotRadio = true, checked = cfg.show == e[2],
+                func = function() cfg.show = e[2]; closed = nil; CloseDropDownMenus() end }
+        end
+        list[#list + 1] = { text = "Show", hasArrow = true, notCheckable = true, menuList = sub }
+        AddSizeMenu(list)
+        list[#list + 1] = { text = "Export", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_EXPORT") end }
+        list[#list + 1] = { text = "Import", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_IMPORT") end }
     end
-    list[#list + 1] = { text = "Settings", isTitle = true, notCheckable = true }
-    local sub = {}
-    for _, e in ipairs({ { "Never", "never" }, { "In combat", "combat" }, { "Always" } }) do
-        sub[#sub + 1] = { text = e[1], isNotRadio = true, checked = cfg.show == e[2],
-            func = function() cfg.show = e[2]; closed = nil; CloseDropDownMenus() end }
+    list[#list + 1] = { text = setup and "Leave setup" or "Setup", notCheckable = true, func = ToggleSetup }
+    if not setup then -- setup keeps the meter open
+        list[#list + 1] = { text = "Hide", notCheckable = true, func = function() closed = true; live:Hide() end }
     end
-    list[#list + 1] = { text = "Show", hasArrow = true, notCheckable = true, menuList = sub }
-    AddFontMenus(list)
-    list[#list + 1] = { text = "Export", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_EXPORT") end }
-    list[#list + 1] = { text = "Import", notCheckable = true, func = function() StaticPopup_Show("POCKETWATCH_IMPORT") end }
+    list[#list + 1] = { text = "Close", notCheckable = true } -- any click closes the menu
     Open(list)
 end)
 
@@ -570,17 +568,15 @@ local function Decode(s)
 end
 
 local SHOW = { [""] = true, never = true, combat = true }
-local OUTLINE = { [""] = true, OUTLINE = true, THICKOUTLINE = true }
 local POINT = { TOPLEFT = true, TOP = true, TOPRIGHT = true, LEFT = true, CENTER = true, RIGHT = true, BOTTOMLEFT = true, BOTTOM = true, BOTTOMRIGHT = true }
 
 local function Export()
     local hide = ""
     for i = 1, 6 do hide = hide .. (cfg.hide[i] and "1" or "0") end
     local p = cfg[live:GetName()] or DEFAULT[live:GetName()]
-    local t = { "PW1", hide, cfg.show or "", cfg.useful and "1" or "0", p[1], format("%.1f", p[2]), format("%.1f", p[3]) }
+    local t = { "PW1", hide, cfg.show or "", "1", p[1], format("%.1f", p[2]), format("%.1f", p[3]) }
     for _, k in ipairs({ "num", "lbl" }) do
-        local o = FontOpt(k)
-        t[#t + 1] = o.combat and "1" or "0"; t[#t + 1] = o.size or ""; t[#t + 1] = o.outline or ""
+        t[#t + 1] = k == "num" and "1" or "0"; t[#t + 1] = FontOpt(k).size or ""; t[#t + 1] = "" -- face and outline are fixed, kept for the PW1 format
     end
     return Encode(table.concat(t, ";"))
 end
@@ -591,14 +587,14 @@ local function Parse(text) -- a settings table, or nil if anything is off: paste
     local x, y = tonumber(t[6]), tonumber(t[7])
     if #t ~= 13 or t[1] ~= "PW1" or not t[2]:match("^[01][01][01][01][01][01]$") or not SHOW[t[3]] or not POINT[t[5]]
         or not (x and y and abs(x) < 1e5 and abs(y) < 1e5) then return end
-    local c = { hide = {}, show = t[3] ~= "" and t[3] or nil, useful = t[4] == "1" or nil, font = { live = {} } }
+    local c = { hide = {}, show = t[3] ~= "" and t[3] or nil, font = { live = {} } }
     for i = 1, 6 do c.hide[i] = t[2]:sub(i, i) == "1" or nil end
     c[live:GetName()] = { t[5], x, y }
     for i, k in ipairs({ "num", "lbl" }) do
         local j = 5 + 3 * i -- 8, 11
         local size = tonumber(t[j + 1])
-        if t[j + 1] ~= "" and not (size and size >= 8 and size <= 32) or not OUTLINE[t[j + 2]] then return end
-        c.font.live[k] = { combat = t[j] == "1" or nil, size = size, outline = t[j + 2] ~= "" and t[j + 2] or nil }
+        if t[j + 1] ~= "" and not (size and size >= 8 and size <= 32) then return end
+        c.font.live[k] = { size = size }
     end
     return c
 end
@@ -637,8 +633,6 @@ Popup("POCKETWATCH_IMPORT", "Paste Pocketwatch settings: they replace this spec'
 local TICK = 0.5 -- seconds between refreshes
 local acc, lastCombat = 0, -999
 
-local function OnOff(b) return b and "|cff00ff00ON|r" or "|cffff0000OFF|r" end
-
 local function Status()
     local shown = cfg.show == "combat" and "in combat" or cfg.show or "always"
     Log(string.format("the meter shows %s. Setup mode: %s.", shown, OnOff(setup)))
@@ -648,7 +642,7 @@ local function PrintHelp()
     Log("commands:")
     DEFAULT_CHAT_FRAME:AddMessage("  /pw setup  - show the meter with sample data to move it and change settings, again to leave")
     DEFAULT_CHAT_FRAME:AddMessage("  /pw status  - show current settings")
-    DEFAULT_CHAT_FRAME:AddMessage("  hover a number for the ranking; right-click picks the values, Show and fonts are there during setup")
+    DEFAULT_CHAT_FRAME:AddMessage("  hover a number for the ranking; right-click picks the values, Show and Text size are there during setup")
 end
 
 SLASH_POCKETWATCH1 = "/pocketwatch"
@@ -657,8 +651,7 @@ SlashCmdList["POCKETWATCH"] = function(msg)
     if not cfg then return end
     local cmd = strlower(strtrim(msg or ""))
     if cmd == "setup" then
-        setup = not setup
-        Log("setup mode: " .. OnOff(setup) .. (setup and ". Drag to move, right-click for settings, /pw setup again to release." or "."))
+        ToggleSetup()
     elseif cmd == "status" then
         Status()
     else
@@ -704,7 +697,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     elseif ev == "PLAYER_ENTERING_WORLD" then
         wipe(shields); wipe(marks); Scan(); LoadSpec() -- talents are only reliable now
         -- ElvUI skins buttons that exist when a menu initializes; our size list is long, so make them up front
-        if UIDROPDOWNMENU_MAXBUTTONS < 20 then UIDropDownMenu_CreateFrames(2, 20); UIDropDownMenu_InitializeHelper(menu) end
+        if UIDROPDOWNMENU_MAXBUTTONS < 28 then UIDropDownMenu_CreateFrames(2, 28); UIDropDownMenu_InitializeHelper(menu) end
     elseif ev == "ACTIVE_TALENT_GROUP_CHANGED" then LoadSpec()
     else Scan() end
 end)
