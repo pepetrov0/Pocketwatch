@@ -1,7 +1,7 @@
 # Pocketwatch
 
 ![WoW 3.3.5a (WotLK)](https://img.shields.io/badge/WoW-3.3.5a%20WotLK-a335ee?style=flat-square)
-![Version](https://img.shields.io/badge/version-2.6.0-6f42c1?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.6.1-6f42c1?style=flat-square)
 
 [Features](#features) • [Installation](#installation) • [Usage](#usage) • [How it works](#how-it-works) • [FAQ](#faq)
 
@@ -76,3 +76,7 @@ The ranking shows the whole group. Hold **Shift** to see only your class.
 
 **Are settings shared between characters?**
 No. They are saved per character; the cells also per talent spec.
+
+## License
+
+[MIT](LICENSE)

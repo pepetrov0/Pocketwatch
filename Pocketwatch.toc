@@ -2,7 +2,7 @@
 ## Title: Pocketwatch
 ## Notes: Tiny personal meter: the numbers you pick, rolling in combat, the fight's averages after it, with a ranking on hover. Use /pw.
 ## Author: Petar Petrov
-## Version: 2.6.0
+## Version: 2.6.1
 ## SavedVariablesPerCharacter: PocketwatchDB
 
 Pocketwatch.lua
