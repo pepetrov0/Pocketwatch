@@ -63,7 +63,7 @@ Right-click the meter to choose which values to show, hide overkill/overheal, or
 
 ## How it works
 
-Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active (casting or attacking, shared by damage and healing; pauses of up to 3 seconds count, DoT ticks and pets do not), so someone who joined late is not penalized. Damage taken is divided by the seconds they were hit. Threat has no log event, so it is sampled once a second on your target, and only while a threat value is visible; average TPS comes from the gains between those samples.
+Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active (casting or attacking, shared by damage and healing; pauses of up to 3 seconds count, DoT ticks and pets do not), so someone who joined late is not penalized. Damage taken is divided by the seconds they were hit. A fight starts when you enter combat and lasts until nobody in the group is in combat, so dying, Feign Death or Vanish does not end it. Threat has no log event, so it is sampled once a second on your target, and only while a threat value is visible; average TPS comes from the gains between those samples.
 
 ## FAQ
 

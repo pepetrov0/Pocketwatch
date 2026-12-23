@@ -44,7 +44,7 @@ local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amo
 local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, seconds hit, last second hit, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
 local busy, mybusy = {}, {} -- activity (casting and attacking): guid -> { seconds, last second } / second -> true for me
 local me, closed -- closed: hidden from the right-click menu until the next fight
-local frozen -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
+local frozen = true -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
 local setup = false -- /pw setup: the meter stays open for moving, showing sample data out of combat
 local cfg -- settings of the active talent spec of this character: { hide, show, useful, ..., [frame name] = position }
 
@@ -363,6 +363,15 @@ local function RefreshLive(combat)
     Put(cells[6], eta and eta < 100 and format("%s%ds", lead >= 0 and "+" or "-", eta) or "--") -- same sign as Lead: + I am on top, - someone is ahead
 end
 
+-- the fight goes on while anyone in the group is in combat: my death, Feign Death or Vanish doesn't end it
+-- only my own combat starts one, so others fighting elsewhere don't bring up the meter
+local function InCombat()
+    if UnitAffectingCombat("player") then return true end
+    if frozen then return false end
+    for _, p in pairs(roster) do if UnitAffectingCombat(p.unit) then return true end end
+    return false
+end
+
 ---------------------------------------------------------------- tooltip: the fight's averages of my class (or the group) for the hovered number
 local list, pool = {}, {} -- sorted rows / their reusable entry tables
 local function ByValue(a, b) return a.v > b.v end
@@ -403,7 +412,7 @@ local ALL = { 1, FRIENDLY, 2, 3, THREAT } -- stat slots in the order of the Ctrl
 local function ShowTip(m) -- m: stat slot, or 0 for the top three of everything
     GameTooltip:SetOwner(live, "ANCHOR_TOP")
     if m == 0 then
-        local combat = UnitAffectingCombat("player")
+        local combat = InCombat()
         for _, slot in ipairs(ALL) do if slot ~= THREAT or combat then Section(slot, 3) end end -- threat means nothing after the fight
     else
         Section(m, MAX_ROWS)
@@ -676,14 +685,17 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     hovered = nil -- roster, spec or combat changed: rebuild an open tooltip
     if ev == "PLAYER_REGEN_ENABLED" then
         lastCombat = GetTime(); acc = TICK -- switch to the averages now
-    elseif ev == "PLAYER_REGEN_DISABLED" then -- new fight: start every meter from zero
-        closed = nil; frozen = false; acc = TICK
+    elseif ev == "PLAYER_REGEN_DISABLED" then
+        acc = TICK
         if setup then setup = false; CloseDropDownMenus(); Log("setup mode: off, combat started.") end
-        wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
-        for m = 1, #stat do wipe(stat[m]) end
-        for m = 1, #buckets do wipe(buckets[m]); wipe(ubuckets[m]) end
-        wipe(busy); wipe(mybusy)
-        wipe(hist); wipe(last)
+        if frozen then -- new fight: start every meter from zero (back from a battle res the same fight goes on)
+            closed = nil; frozen = false
+            wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
+            for m = 1, #stat do wipe(stat[m]) end
+            for m = 1, #buckets do wipe(buckets[m]); wipe(ubuckets[m]) end
+            wipe(busy); wipe(mybusy)
+            wipe(hist); wipe(last)
+        end
     elseif ev == "ADDON_LOADED" then
         if ts ~= "Pocketwatch" then return end
         SkinElvUI()
@@ -700,7 +712,7 @@ f:SetScript("OnUpdate", function(_, dt)
     acc = acc + dt; if acc < TICK then return end
     local elapsed, now, hide = acc, GetTime(), cfg.hide
     acc = 0
-    local combat = UnitAffectingCombat("player")
+    local combat = InCombat()
     if combat then
         lastCombat = now
         for g, p in pairs(roster) do if UnitCastingInfo(p.unit) or UnitChannelInfo(p.unit) then Act(g) end end -- long casts and channels: active throughout
