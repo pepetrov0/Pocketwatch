@@ -35,6 +35,7 @@ Rule({ 9, none = 4 }, 65686)                                            -- Twin 
 Rule({ 9, none = 32 }, 65684)                                           -- Dark Essence: shadow damage isn't credited
 
 local THREAT, FRIENDLY = 4, 5 -- stat slots after damage, healing and damage taken
+local ACTIVITY = 6 -- not a stat slot: read from busy
 local roster, pets = {}, {} -- guid -> {name, class, unit} / guid -> owner guid
 local miss = {} -- guid -> time of a failed owner lookup: the tooltip lookup is slow, so it is retried after 2s, not on every event
 local marks = {} -- Mark of Blood: marked mob guid -> the Death Knight who gets credit for the heals it causes
@@ -42,6 +43,7 @@ local shields = {} -- victim guid -> spell id -> { caster guid, applied time, SH
 local buckets, ubuckets = { {}, {}, {} }, { {}, {}, {} } -- [slot][second] = amount / useful amount, for me only: feeds the in-combat rolling rate
 local stat = { {}, {}, {}, {}, {} } -- [slot][guid] = { total, seconds hit, last second hit, useful total }: feeds the averages; also THREAT gained and FRIENDLY damage
 local busy, mybusy = {}, {} -- activity (casting and attacking): guid -> { seconds, last second } / second -> true for me
+local start, lastCombat -- when the fight began / was last seen going on
 local me, closed -- closed: Hide picked in the right-click menu, hidden until the next fight
 local seen = -999 -- when the cursor was last on the meter: restarts the auto-hide timer
 local frozen = true -- 2s after combat the fight's numbers stop changing, so later heals and falls don't skew the averages
@@ -136,7 +138,11 @@ local function Rate(m, useful) -- my rolling rate over the active seconds of the
     return sum / max(1, n) -- no active second yet: 0 / 1
 end
 
-local function Avg(m, g, useful) -- average over active seconds, and the total it comes from
+local function Avg(m, g, useful) -- average over active seconds, and the total it comes from; activity: active seconds, and their % of the fight
+    if m == ACTIVITY then
+        local n = busy[g] and busy[g][1] or 0
+        return n, n > 0 and min(100, 100 * n / (floor(lastCombat) - floor(start) + 1)) or 0 -- capped: late log events can add a second
+    end
     local s = stat[m][g]; if not s then return 0, 0 end
     local total = s[useful and 4 or 1]
     local n = m == 3 and s[2] or busy[g] and busy[g][1] or 0 -- no cast or attack seen: no time, 0
@@ -149,7 +155,7 @@ local function SampleThreat(dt)
     tacc = tacc + dt; if tacc < 1 then return end
     tacc = 0
     local g = UnitGUID("target")
-    if g ~= tguid then tguid = g; wipe(hist); wipe(last) end -- new target: old values are not comparable
+    if g ~= tguid then tguid = g; for _, h in pairs(hist) do wipe(h) end; wipe(last) end -- new target: old values are not comparable; the tables are reused
     if not g or not UnitCanAttack("player", "target") then return end
     local b = floor(GetTime())
     for guid, p in pairs(roster) do
@@ -311,6 +317,7 @@ local METRIC = {
     { name = "Threat", rate = "TPS", avg = "THRT", slot = THREAT },
     { name = "Lead", rate = "Lead", avg = "Lead" },
     { name = "ETA", rate = "ETA", avg = "ETA" },
+    { name = "Activity", rate = "ACT", avg = "ACT", slot = ACTIVITY },
 }
 local MAX_CELLS = 8
 local CELLS = { 2, 4, 5, 6, 7, 8, 1, 3 } -- what each cell shows until switched; the first six by default
@@ -350,7 +357,7 @@ local function Fmt(v) return v >= 1e6 and format("%.2fm", v / 1e6) or v >= 1e3 a
 
 local function Put(fs, text) if fs.last ~= text then fs.last = text; fs:SetText(text) end end -- SetText only when it changed
 
-local SAMPLE = { "12.9k", "12.3k", "9.4k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s" } -- by METRIC index
+local SAMPLE = { "12.9k", "12.3k", "9.4k", "8.1k", "4.2k", "9.8k", "+1.2k", "+12s", "42s" } -- by METRIC index
 
 local function Color(i, c) if cells[i].color ~= c then cells[i].color = c; cells[i]:SetTextColor(c.r, c.g, c.b) end end
 
@@ -366,6 +373,7 @@ local function RefreshLive(combat)
             text = SAMPLE[id]
             if m.name == "Lead" then color = GREEN_FONT_COLOR end
         elseif m.slot == THREAT and combat then text = Fmt(max(ThreatRate(me), 0))
+        elseif m.slot == ACTIVITY then text = format("%ds", (Avg(ACTIVITY, me)))
         elseif m.slot then text = Fmt(combat and Rate(m.slot, m.useful) or Avg(m.slot, me, m.useful)) -- after the fight: its averages
         elseif m.name == "Lead" then
             if lead then text, color = (lead >= 0 and "+" or "-") .. Fmt(abs(lead)), lead >= 0 and GREEN_FONT_COLOR or RED_FONT_COLOR end
@@ -408,7 +416,7 @@ local function Section(metric, size) -- adds the ranking of one metric, size row
     for i = #list, n + 1, -1 do list[i] = nil end
     table.sort(list, ByValue)
     if GameTooltip:NumLines() > 0 then GameTooltip:AddLine(" ") end
-    GameTooltip:AddDoubleLine("Average " .. metric.name, everyone and "group" or "your class")
+    GameTooltip:AddDoubleLine((m == ACTIVITY and "" or "Average ") .. metric.name, everyone and "group" or "your class")
     for i = 1, min(n, size) do
         local rank = i
         if i == MAX_ROWS then -- in the full ranking always show me: if I'm below the top rows, I take the last one
@@ -416,11 +424,11 @@ local function Section(metric, size) -- adds the ranking of one metric, size row
         end
         local e = list[rank]
         local c = RAID_CLASS_COLORS[e.class] or NORMAL_FONT_COLOR
-        GameTooltip:AddDoubleLine(rank .. ". " .. e.name .. (e.g == me and "*" or ""), Fmt(e.v) .. "  (" .. Fmt(e.total) .. ")", c.r, c.g, c.b, c.r, c.g, c.b)
+        GameTooltip:AddDoubleLine(rank .. ". " .. e.name .. (e.g == me and "*" or ""), m == ACTIVITY and format("%ds  (%d%%)", e.v, e.total) or Fmt(e.v) .. "  (" .. Fmt(e.total) .. ")", c.r, c.g, c.b, c.r, c.g, c.b)
     end
 end
 
-local ALL = { METRIC[1], METRIC[2], FF, METRIC[3], METRIC[4], METRIC[5], METRIC[6] } -- the Ctrl overview
+local ALL = { METRIC[1], METRIC[2], FF, METRIC[3], METRIC[4], METRIC[5], METRIC[6], METRIC[9] } -- the Ctrl overview
 
 local function ShowTip(id) -- id: METRIC index, or 0 for the top three of everything
     GameTooltip:SetOwner(live, "ANCHOR_TOP")
@@ -635,7 +643,7 @@ local function Parse(text) -- the character and spec settings, or nil if anythin
     local s = Decode((text:gsub("%s", ""))); if not s then return end
     local t = { strsplit(";", s) }
     local n, x, y = tonumber(t[2]), tonumber(t[5]), tonumber(t[6])
-    if #t ~= 9 or t[1] ~= "PW2" or not (t[2]:match("^%d$") and n >= 1 and n <= MAX_CELLS) or not t[3]:match("^[1-8][1-8][1-8][1-8][1-8][1-8][1-8][1-8]$")
+    if #t ~= 9 or t[1] ~= "PW2" or not (t[2]:match("^%d$") and n >= 1 and n <= MAX_CELLS) or not t[3]:match("^[1-9][1-9][1-9][1-9][1-9][1-9][1-9][1-9]$")
         or not POINT[t[4]] or not (x and y and abs(x) < 1e5 and abs(y) < 1e5) then return end
     local char = { pos = { t[4], x, y }, font = {} }
     for i, k in ipairs({ "num", "lbl" }) do
@@ -683,7 +691,8 @@ Popup("POCKETWATCH_IMPORT", "Paste Pocketwatch settings: they replace yours and 
 
 ---------------------------------------------------------------- driver (always shown, so it keeps sampling while the meter is hidden)
 local TICK = 0.5 -- seconds between refreshes
-local acc, lastCombat = 0, -999
+local acc = 0
+lastCombat = -999
 
 local function Status()
     Log(string.format("enabled: %s. Configure mode: %s.", OnOff(not db.disabled), OnOff(config)))
@@ -737,7 +746,7 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
         acc, closed = TICK, nil
         if config then config = false; CloseDropDownMenus(); Log("configure mode: off, combat started.") end
         if frozen then -- new fight: start every meter from zero (back from a battle res the same fight goes on)
-            frozen = false
+            frozen, start, lastCombat = false, GetTime(), GetTime()
             wipe(shields); ScanShields() -- shields whose removal we never saw (out of range) don't linger
             for m = 1, #stat do wipe(stat[m]) end
             for m = 1, #buckets do wipe(buckets[m]); wipe(ubuckets[m]) end
@@ -763,9 +772,11 @@ f:SetScript("OnUpdate", function(_, dt)
     if db.disabled and not config then frozen = true return end -- already hidden; frozen, so the next fight starts from zero
     local combat = InCombat()
     if combat then
+        start = start or now -- reloaded mid-fight: no PLAYER_REGEN_DISABLED
         lastCombat = now
         for g, p in pairs(roster) do if UnitCastingInfo(p.unit) or UnitChannelInfo(p.unit) then Act(g) end end -- long casts and channels: active throughout
         SampleThreat(elapsed) -- always, so a cell switched to threat mid-fight has the whole fight
+        for m = 1, 3 do Rate(m) end -- trims the rolling buckets even when no cell reads them
     end
     if not frozen then hovered = nil end -- rebuild an open tooltip while its numbers move; before the line below, for one last rebuild
     frozen = not combat and now - lastCombat >= 2 -- 2s: late log events after combat ends

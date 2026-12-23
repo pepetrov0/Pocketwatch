@@ -11,10 +11,10 @@ A tiny personal meter: your rolling numbers in combat, your averages after it.
 
 ## Features
 
-- **Live meter** – 1 to 8 cells, each showing what you pick: Damage, Useful Damage, Healing, Useful Healing, Damage Taken, Threat, Lead or ETA. Rates roll over 30 seconds; Lead is your threat lead and ETA how long until the gap closes
+- **Live meter** – 1 to 8 cells, each showing what you pick: Damage, Useful Damage, Healing, Useful Healing, Damage Taken, Threat, Lead, ETA or Activity. Rates roll over 30 seconds; Lead is your threat lead, ETA how long until the gap closes and Activity the seconds you were active this fight
 - **Switch in place** – scroll over a cell, or right-click it
 - **Averages after combat** – the same window switches to your averages for the whole fight, captioned DMG, HEAL, TKN and THRT (a `u` marks the useful ones)
-- **Ranking on hover** – point at a damage, healing, damage taken or threat cell for the group's top ten by average, with totals; you are always listed. The damage tooltips also rank friendly damage, when there was any. Hold **Shift** for your class only, or **Ctrl** anywhere on the meter for the top three of everything (threat only during combat)
+- **Ranking on hover** – point at a damage, healing, damage taken or threat cell for the group's top ten by average, with totals (an Activity cell ranks by active seconds, with their percentage of the fight); you are always listed. The damage tooltips also rank friendly damage, when there was any. Hold **Shift** for your class only, or **Ctrl** anywhere on the meter for the top three of everything (threat only during combat)
 - **Absorbs count as healing** – shields such as Power Word: Shield and Ice Barrier are credited to the caster
 - **Settings** – saved per character; the number of cells and what they show also per talent spec
 - **ElvUI skin** – picks up the ElvUI look automatically when it is loaded
@@ -64,7 +64,7 @@ Scroll over a cell to switch what it shows. Right-click a cell to pick from the 
 
 ## How it works
 
-Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active (casting or attacking, shared by damage and healing; pauses of up to 5 seconds count, DoT ticks and pets do not), so someone who joined late is not penalized. Damage taken is divided by the seconds they were hit. A fight starts when you enter combat and lasts until nobody in the group is in combat, so dying, Feign Death or Vanish does not end it. Threat has no log event, so it is sampled once a second on your target; average TPS comes from the gains between those samples.
+Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active (casting or attacking, shared by damage and healing; pauses of up to 5 seconds count, DoT ticks and pets do not; Activity shows these seconds), so someone who joined late is not penalized. Damage taken is divided by the seconds they were hit. A fight starts when you enter combat and lasts until nobody in the group is in combat, so dying, Feign Death or Vanish does not end it. Threat has no log event, so it is sampled once a second on your target; average TPS comes from the gains between those samples.
 
 ## FAQ
 
