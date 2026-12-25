@@ -64,7 +64,7 @@ Scroll over a cell to switch what it shows. Right-click a cell to pick from the 
 
 ## How it works
 
-Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active (casting or attacking, shared by damage and healing; pauses of up to 5 seconds count, DoT ticks and pets do not; Activity shows these seconds), so someone who joined late is not penalized. Damage taken is divided by the seconds they were hit. A fight starts when you enter combat and lasts until nobody in the group is in combat, so dying, Feign Death or Vanish does not end it. Threat has no log event, so it is sampled once a second on your target; average TPS comes from the gains between those samples.
+Pocketwatch reads the combat log. Your own live rates are averaged over the last 30 seconds; the averages divide each player's total by the seconds they were active (casting or attacking, shared by damage and healing; pauses of up to 5 seconds count, DoT ticks and pets do not, but what you do from a vehicle does; Activity shows these seconds), so someone who joined late is not penalized. Damage taken is divided by the seconds they were hit. A fight starts when you enter combat and lasts until nobody in the group is in combat, so dying, Feign Death or Vanish does not end it. Threat has no log event, so it is sampled once a second on your target; average TPS comes from the gains between those samples.
 
 ## FAQ
 

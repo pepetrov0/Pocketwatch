@@ -54,7 +54,7 @@ local cfg -- the active talent spec's: { n = number of cells, cells = { METRIC i
 ---------------------------------------------------------------- roster
 local function AddMember(u, p)
     local g = UnitGUID(u); if not g then return end
-    roster[g] = { name = UnitName(u), class = select(2, UnitClass(u)), unit = u }
+    roster[g] = { name = UnitName(u), class = select(2, UnitClass(u)), unit = u, pet = p }
     if p and UnitExists(p) then pets[UnitGUID(p)] = g end
 end
 
@@ -129,6 +129,13 @@ local function Act(g)
         if g == me then mybusy[t] = true end
     end
     a[2] = b
+end
+
+-- who is acting: a group member, also through the vehicle they drive (its guid and unit are their pet's); real pets don't count
+local function Actor(g)
+    if roster[g] then return g end
+    local o = pets[g]
+    if o and UnitHasVehicleUI(roster[o].unit) then return o end
 end
 
 local function Rate(m, useful) -- my rolling rate over the active seconds of the window: idle seconds don't count
@@ -731,11 +738,12 @@ end
 
 local f = CreateFrame("Frame")
 f:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
+for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "PARTY_MEMBERS_CHANGED", "RAID_ROSTER_UPDATE", "UNIT_PET", "UNIT_ENTERED_VEHICLE", "ADDON_LOADED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED" }) do f:RegisterEvent(e) end
 f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9)
     if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
         if db and db.disabled then return end -- disabled: no tracking at all
-        if ACTIONS[e] and roster[sg] and not frozen then Act(sg) end
+        local a = ACTIONS[e] and not frozen and Actor(sg)
+        if a then Act(a) end
         local h = CLEU[e]; if h then h(sg, sn, sf, dg, dn, df, a1, a2, a3, a4, a5, a6, a7, a8, a9) end
         return
     end
@@ -774,7 +782,10 @@ f:SetScript("OnUpdate", function(_, dt)
     if combat then
         start = start or now -- reloaded mid-fight: no PLAYER_REGEN_DISABLED
         lastCombat = now
-        for g, p in pairs(roster) do if UnitCastingInfo(p.unit) or UnitChannelInfo(p.unit) then Act(g) end end -- long casts and channels: active throughout
+        for g, p in pairs(roster) do -- long casts and channels: active throughout
+            local u = UnitHasVehicleUI(p.unit) and p.pet or p.unit
+            if UnitCastingInfo(u) or UnitChannelInfo(u) then Act(g) end
+        end
         SampleThreat(elapsed) -- always, so a cell switched to threat mid-fight has the whole fight
         for m = 1, 3 do Rate(m) end -- trims the rolling buckets even when no cell reads them
     end
