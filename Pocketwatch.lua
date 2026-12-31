@@ -774,7 +774,10 @@ f:SetScript("OnEvent", function(self, ev, ts, e, sg, sn, sf, dg, dn, df, a1, a2,
     elseif ev == "PLAYER_ENTERING_WORLD" then
         wipe(shields); wipe(marks); Scan(); LoadSpec() -- talents are only reliable now
         -- ElvUI skins buttons that exist when a menu initializes; our size list is long, so make them up front
-        if UIDROPDOWNMENU_MAXBUTTONS < 28 then UIDropDownMenu_CreateFrames(2, 28); UIDropDownMenu_InitializeHelper(menu) end
+        -- only AddButton creates them securely: calling UIDropDownMenu_CreateFrames here blocks Set Focus. The
+        -- empty entries stay in a hidden list, which the next menu resets.
+        local blank = {}
+        while UIDROPDOWNMENU_MAXBUTTONS < 28 do UIDropDownMenu_AddButton(blank, 2) end
     elseif ev == "ACTIVE_TALENT_GROUP_CHANGED" then LoadSpec()
     else Scan() end
 end)
