@@ -333,6 +333,11 @@ local function Shown(i) return cfg.cells[i] or CELLS[i] end -- METRIC index of c
 -- me only: rolling rates in combat, the fight's averages after it
 local CELL, DEFAULT_N = 44, 6
 local live = Frame("PocketwatchLive", DEFAULT_N * CELL + 2 * PAD, 38)
+live:HookScript("OnShow", function(self) -- layers like the action bars
+    local bar = ElvUI_Bar1 or MainMenuBar
+    self:SetFrameStrata(bar:GetFrameStrata())
+    self:SetFrameLevel(bar:GetFrameLevel())
+end)
 local cells, caps = {}, {}
 for i = 1, MAX_CELLS do
     cells[i] = live:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
