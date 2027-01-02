@@ -336,7 +336,9 @@ local live = Frame("PocketwatchLive", DEFAULT_N * CELL + 2 * PAD, 38)
 live:HookScript("OnShow", function(self) -- layers like the action bars
     local bar = ElvUI_Bar1 or MainMenuBar
     self:SetFrameStrata(bar:GetFrameStrata())
-    self:SetFrameLevel(bar:GetFrameLevel())
+    local level = bar:GetFrameLevel()
+    for _, button in ipairs({ bar:GetChildren() }) do level = math.max(level, button:GetFrameLevel()) end
+    self:SetFrameLevel(level + 1) -- above the buttons, not between them and the bar
 end)
 local cells, caps = {}, {}
 for i = 1, MAX_CELLS do
